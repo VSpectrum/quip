@@ -1,0 +1,18 @@
+[package]
+name = "quip"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "A quiet code editor for macOS"
+
+[dependencies]
+quip-core = { path = "../quip-core" }
+quip-extensions = { path = "../quip-extensions" }
+quip-lsp = { path = "../quip-lsp" }
+quip-syntax = { path = "../quip-syntax" }
+eframe = "0.37"
+egui = "0.37"
+env_logger = "0.11"
+log = "0.4"
+rfd = "0.18"

@@ -1,0 +1,14 @@
+[package]
+name = "quip-extensions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Feature manifests: languages, language servers, and linters"
+
+[dependencies]
+quip-core = { path = "../quip-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+toml = "0.8"

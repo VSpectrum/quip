@@ -1,0 +1,16 @@
+[package]
+name = "quip-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Release timings for the Quip buffer and highlighters"
+publish = false
+
+[[bin]]
+name = "quip-bench"
+path = "src/main.rs"
+
+[dependencies]
+quip-core = { path = "../quip-core" }
+quip-syntax = { path = "../quip-syntax" }

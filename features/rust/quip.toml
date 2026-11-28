@@ -1,0 +1,17 @@
+# Built in, and also loaded from disk so you can change the server
+# without recompiling. A missing `grammar` keeps the compiled Rust grammar.
+
+id = "rust"
+name = "Rust"
+version = "0.1.0"
+description = "Tree-sitter grammar and rust-analyzer."
+
+[language]
+id = "rust"
+extensions = ["rs"]
+grammar = "rust"
+
+[lsp]
+command = "rust-analyzer"
+args = []
+root_markers = ["Cargo.toml", "rust-toolchain.toml"]

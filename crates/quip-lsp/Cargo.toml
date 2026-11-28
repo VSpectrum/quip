@@ -1,0 +1,12 @@
+[package]
+name = "quip-lsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Stdio Language Server Protocol client for Quip"
+
+[dependencies]
+quip-core = { path = "../quip-core" }
+log = "0.4"
+serde_json = "1"

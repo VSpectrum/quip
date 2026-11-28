@@ -1,0 +1,24 @@
+# Python. The built-in feature already registers the grammar and pylsp.
+# This file is the one to edit when you want a different language server.
+# A missing `grammar` would keep the compiled Python grammar.
+#
+# Quip detects virtual environments (.venv, venv, .env, env, and
+# folders such as .venvs and .envs) and starts the server with the
+# interpreter you pick from the status bar. pylsp reads that interpreter
+# as the Jedi environment, so completions follow the selected environment.
+# If the environment has its own pylsp, that copy is used.
+
+id = "python"
+name = "Python"
+version = "0.1.0"
+description = "Tree-sitter grammar and a Python language server."
+
+[language]
+id = "python"
+extensions = ["py", "pyi"]
+grammar = "python"
+
+[lsp]
+command = "pylsp"
+args = []
+root_markers = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "poetry.lock"]

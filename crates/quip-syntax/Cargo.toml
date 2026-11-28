@@ -1,0 +1,12 @@
+[package]
+name = "quip-syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Tree-sitter grammars and syntax highlighting for Quip"
+
+[dependencies]
+tree-sitter = "0.26"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
