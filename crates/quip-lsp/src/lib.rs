@@ -6,6 +6,7 @@
 //! capability registration, progress tokens) are answered on the reader thread.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -15,6 +16,68 @@ use std::thread;
 
 use quip_core::{Diagnostic, DiagnosticOrigin, Severity};
 use serde_json::{json, Value};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompletionKind {
+    Function,
+    Method,
+    Constructor,
+    Field,
+    Variable,
+    Class,
+    Module,
+    Property,
+    Keyword,
+    Constant,
+    Struct,
+    Enum,
+    Snippet,
+    Other,
+}
+
+impl CompletionKind {
+    pub fn from_lsp(code: Option<u64>) -> Self {
+        match code {
+            Some(2) => Self::Method,
+            Some(3) => Self::Function,
+            Some(4) => Self::Constructor,
+            Some(5) => Self::Field,
+            Some(6) => Self::Variable,
+            Some(7 | 8) => Self::Class,
+            Some(9) => Self::Module,
+            Some(10) => Self::Property,
+            Some(13 | 20) => Self::Enum,
+            Some(14) => Self::Keyword,
+            Some(15) => Self::Snippet,
+            Some(21) => Self::Constant,
+            Some(22) => Self::Struct,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn is_callable(self) -> bool {
+        matches!(self, Self::Function | Self::Method)
+    }
+
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Function => "fn",
+            Self::Method => "meth",
+            Self::Constructor => "init",
+            Self::Field => "field",
+            Self::Variable => "var",
+            Self::Class => "cls",
+            Self::Module => "mod",
+            Self::Property => "prop",
+            Self::Keyword => "kw",
+            Self::Constant => "const",
+            Self::Struct => "struct",
+            Self::Enum => "enum",
+            Self::Snippet => "snip",
+            Self::Other => "",
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompletionEdit {
@@ -28,16 +91,51 @@ pub struct CompletionEdit {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompletionEntry {
     pub label: String,
+    pub filter_text: String,
     pub detail: Option<String>,
+    pub documentation: Option<String>,
     pub insert_text: String,
+    pub kind: CompletionKind,
     pub edit: Option<CompletionEdit>,
+    /// Raw LSP `CompletionItem` retained when documentation has not been resolved yet.
+    pub raw_resolve: Option<Value>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HoverInfo {
+    pub contents: String,
+    /// Optional `(start_line, start_utf16, end_line, end_utf16)` range returned by the server.
+    pub range: Option<(u32, u32, u32, u32)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignatureHelpInfo {
+    pub label: String,
+    pub documentation: Option<String>,
+    pub parameters: Vec<String>,
+    pub active_parameter: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocationTarget {
+    pub uri: String,
+    pub line: u32,
+    pub character: u32,
+}
+
+#[derive(Debug, Default)]
 pub struct LspOutput {
     pub diagnostics: Vec<(String, Vec<Diagnostic>)>,
     /// `Some` when a completion response arrived this poll, including an empty list.
     pub completions: Option<Vec<CompletionEntry>>,
+    /// Resolved `(label, detail, documentation)` from `completionItem/resolve`.
+    pub resolved_completion: Option<(String, Option<String>, Option<String>)>,
+    /// `Some` when a `textDocument/hover` response arrived.
+    pub hover: Option<Option<HoverInfo>>,
+    /// `Some` when a `textDocument/signatureHelp` response arrived.
+    pub signature_help: Option<Option<SignatureHelpInfo>>,
+    /// `Some` when a `textDocument/definition` response arrived.
+    pub definition: Option<Option<LocationTarget>>,
     pub log: Vec<String>,
 }
 
@@ -49,7 +147,7 @@ pub enum LspStatus {
 }
 
 /// How to start a language server and which settings to hand it.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LspLaunch {
     pub command: String,
     pub args: Vec<String>,
@@ -57,8 +155,23 @@ pub struct LspLaunch {
     pub env: Vec<(String, String)>,
     /// Sent on `initialize`. `Null` omits the field.
     pub initialization_options: Value,
-    /// Answered from `workspace/configuration` by dotted section.
+    /// Sent via `workspace/didChangeConfiguration` and answered from `workspace/configuration`.
     pub settings: Value,
+    /// Optional wakeup callback invoked from the reader thread when LSP messages arrive.
+    pub wake: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl fmt::Debug for LspLaunch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LspLaunch")
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env", &self.env)
+            .field("initialization_options", &self.initialization_options)
+            .field("settings", &self.settings)
+            .field("has_wake", &self.wake.is_some())
+            .finish()
+    }
 }
 
 impl LspLaunch {
@@ -69,6 +182,7 @@ impl LspLaunch {
             env: Vec::new(),
             initialization_options: Value::Null,
             settings: Value::Null,
+            wake: None,
         }
     }
 }
@@ -84,6 +198,10 @@ enum Incoming {
 enum Pending {
     Initialize,
     Completion,
+    CompletionResolve,
+    Hover,
+    SignatureHelp,
+    Definition,
 }
 
 pub struct LspClient {
@@ -93,6 +211,11 @@ pub struct LspClient {
     next_id: i64,
     pending: HashMap<i64, Pending>,
     latest_completion: Option<i64>,
+    latest_resolve: Option<i64>,
+    latest_hover: Option<i64>,
+    latest_signature: Option<i64>,
+    latest_definition: Option<i64>,
+    settings: Value,
     child: Child,
     status: LspStatus,
     stderr_tail: String,
@@ -129,14 +252,16 @@ impl LspClient {
         let stdin_for_reader = Arc::clone(&stdin);
         let tx_stdout = tx.clone();
         let settings = Arc::new(launch.settings.clone());
+        let wake_stdout = launch.wake.clone();
         thread::Builder::new()
             .name("quip-lsp".to_string())
-            .spawn(move || read_stdout(stdout, stdin_for_reader, tx_stdout, settings))
+            .spawn(move || read_stdout(stdout, stdin_for_reader, tx_stdout, settings, wake_stdout))
             .map_err(|err| format!("could not start the language server reader: {err}"))?;
 
+        let wake_stderr = launch.wake.clone();
         thread::Builder::new()
             .name("quip-lsp-err".to_string())
-            .spawn(move || read_stderr(stderr, tx))
+            .spawn(move || read_stderr(stderr, tx, wake_stderr))
             .map_err(|err| format!("could not start the language server log reader: {err}"))?;
 
         let mut client = Self {
@@ -146,6 +271,11 @@ impl LspClient {
             next_id: 1,
             pending: HashMap::new(),
             latest_completion: None,
+            latest_resolve: None,
+            latest_hover: None,
+            latest_signature: None,
+            latest_definition: None,
+            settings: launch.settings.clone(),
             child,
             status: LspStatus::Starting,
             stderr_tail: String::new(),
@@ -176,11 +306,7 @@ impl LspClient {
     }
 
     pub fn poll(&mut self) -> LspOutput {
-        let mut output = LspOutput {
-            diagnostics: Vec::new(),
-            completions: None,
-            log: Vec::new(),
-        };
+        let mut output = LspOutput::default();
         loop {
             match self.incoming.try_recv() {
                 Ok(Incoming::Response { id, result }) => self.on_response(id, result, &mut output),
@@ -188,6 +314,18 @@ impl LspClient {
                     self.pending.remove(&id);
                     if self.latest_completion == Some(id) {
                         self.latest_completion = None;
+                    }
+                    if self.latest_resolve == Some(id) {
+                        self.latest_resolve = None;
+                    }
+                    if self.latest_hover == Some(id) {
+                        self.latest_hover = None;
+                    }
+                    if self.latest_signature == Some(id) {
+                        self.latest_signature = None;
+                    }
+                    if self.latest_definition == Some(id) {
+                        self.latest_definition = None;
                     }
                     output.log.push(message);
                 }
@@ -313,6 +451,84 @@ impl LspClient {
         self.latest_completion = Some(id);
     }
 
+    pub fn request_completion_resolve(&mut self, item: &Value) {
+        if !self.is_ready() {
+            return;
+        }
+        let id = match self.request("completionItem/resolve", item.clone()) {
+            Ok(id) => id,
+            Err(err) => {
+                self.status = LspStatus::Failed(err);
+                return;
+            }
+        };
+        self.pending.insert(id, Pending::CompletionResolve);
+        self.latest_resolve = Some(id);
+    }
+
+    pub fn request_hover(&mut self, uri: &str, line: u32, character: u32) {
+        if !self.is_ready() {
+            return;
+        }
+        let id = match self.request(
+            "textDocument/hover",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character }
+            }),
+        ) {
+            Ok(id) => id,
+            Err(err) => {
+                self.status = LspStatus::Failed(err);
+                return;
+            }
+        };
+        self.pending.insert(id, Pending::Hover);
+        self.latest_hover = Some(id);
+    }
+
+    pub fn request_signature_help(&mut self, uri: &str, line: u32, character: u32) {
+        if !self.is_ready() {
+            return;
+        }
+        let id = match self.request(
+            "textDocument/signatureHelp",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character }
+            }),
+        ) {
+            Ok(id) => id,
+            Err(err) => {
+                self.status = LspStatus::Failed(err);
+                return;
+            }
+        };
+        self.pending.insert(id, Pending::SignatureHelp);
+        self.latest_signature = Some(id);
+    }
+
+    pub fn request_definition(&mut self, uri: &str, line: u32, character: u32) {
+        if !self.is_ready() {
+            return;
+        }
+        let id = match self.request(
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character }
+            }),
+        ) {
+            Ok(id) => id,
+            Err(err) => {
+                self.status = LspStatus::Failed(err);
+                return;
+            }
+        };
+        self.pending.insert(id, Pending::Definition);
+        self.latest_definition = Some(id);
+    }
+
     fn on_response(&mut self, id: i64, result: Value, output: &mut LspOutput) {
         let kind = self.pending.remove(&id);
         match kind {
@@ -320,9 +536,15 @@ impl LspClient {
                 if self.notify("initialized", json!({})).is_err() {
                     self.status = LspStatus::Failed(format!(
                         "could not finish starting {}",
-                        self.command
+                        command_name(&self.command)
                     ));
                     return;
+                }
+                if !self.settings.is_null() {
+                    let _ = self.notify(
+                        "workspace/didChangeConfiguration",
+                        json!({ "settings": self.settings.clone() }),
+                    );
                 }
                 log::info!("language server ready: {}", self.command);
                 self.status = LspStatus::Ready;
@@ -330,7 +552,38 @@ impl LspClient {
             Some(Pending::Completion) => {
                 if self.latest_completion == Some(id) {
                     self.latest_completion = None;
-                    output.completions = Some(parse_completions(&result));
+                    output.completions = Some(parse_completions_owned(result));
+                }
+            }
+            Some(Pending::CompletionResolve) => {
+                if self.latest_resolve == Some(id) {
+                    self.latest_resolve = None;
+                    if let Some(label) = result.get("label").and_then(Value::as_str) {
+                        let detail = result
+                            .get("detail")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let docs = result.get("documentation").and_then(extract_documentation);
+                        output.resolved_completion = Some((label.to_string(), detail, docs));
+                    }
+                }
+            }
+            Some(Pending::Hover) => {
+                if self.latest_hover == Some(id) {
+                    self.latest_hover = None;
+                    output.hover = Some(parse_hover(&result));
+                }
+            }
+            Some(Pending::SignatureHelp) => {
+                if self.latest_signature == Some(id) {
+                    self.latest_signature = None;
+                    output.signature_help = Some(parse_signature_help(&result));
+                }
+            }
+            Some(Pending::Definition) => {
+                if self.latest_definition == Some(id) {
+                    self.latest_definition = None;
+                    output.definition = Some(parse_definition(&result));
                 }
             }
             None => {}
@@ -356,15 +609,38 @@ impl LspClient {
                         "dynamicRegistration": false,
                         "completionItem": {
                             "snippetSupport": false,
-                            "documentationFormat": ["plaintext"]
+                            "documentationFormat": ["plaintext", "markdown"],
+                            "resolveSupport": {
+                                "properties": ["documentation", "detail"]
+                            }
                         }
+                    },
+                    "hover": {
+                        "dynamicRegistration": false,
+                        "contentFormat": ["plaintext", "markdown"]
+                    },
+                    "signatureHelp": {
+                        "dynamicRegistration": false,
+                        "signatureInformation": {
+                            "documentationFormat": ["plaintext", "markdown"],
+                            "parameterInformation": {
+                                "labelOffsetSupport": true
+                            }
+                        }
+                    },
+                    "definition": {
+                        "dynamicRegistration": false,
+                        "linkSupport": true
                     },
                     "publishDiagnostics": {
                         "relatedInformation": false
                     }
                 },
                 "workspace": {
-                    "configuration": true
+                    "configuration": true,
+                    "didChangeConfiguration": {
+                        "dynamicRegistration": false
+                    }
                 }
             }
         });
@@ -495,38 +771,316 @@ pub fn read_message(reader: &mut impl BufRead) -> std::io::Result<Vec<u8>> {
 }
 
 pub fn parse_completions(result: &Value) -> Vec<CompletionEntry> {
-    let items = if let Some(items) = result.as_array() {
-        items
-    } else if let Some(items) = result.get("items").and_then(Value::as_array) {
-        items
-    } else {
-        return Vec::new();
+    parse_completions_owned(result.clone())
+}
+
+pub fn parse_completions_owned(result: Value) -> Vec<CompletionEntry> {
+    let items = match result {
+        Value::Array(items) => items,
+        Value::Object(mut map) => match map.remove("items") {
+            Some(Value::Array(items)) => items,
+            _ => return Vec::new(),
+        },
+        _ => return Vec::new(),
     };
     let mut entries = Vec::with_capacity(items.len());
     for item in items {
-        let Some(label) = item.get("label").and_then(Value::as_str) else {
+        let Some(label_str) = item.get("label").and_then(Value::as_str) else {
             continue;
         };
-        let insert_text = item
+        let label = label_str.to_string();
+        let insert_raw = item
             .get("insertText")
             .and_then(Value::as_str)
-            .unwrap_or(label);
+            .unwrap_or_else(|| label.split('(').next().unwrap_or(&label));
+        let insert_text = plain_insert(insert_raw, &label);
+        let filter_text = item
+            .get("filterText")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                label
+                    .split('(')
+                    .next()
+                    .unwrap_or(&label)
+                    .trim()
+                    .to_string()
+            });
         let detail = item
             .get("detail")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let documentation = item.get("documentation").and_then(extract_documentation);
+        let kind = CompletionKind::from_lsp(item.get("kind").and_then(Value::as_u64));
         let edit = item.get("textEdit").and_then(parse_text_edit);
+        let raw_resolve = if documentation.is_none() {
+            Some(item)
+        } else {
+            None
+        };
         entries.push(CompletionEntry {
-            label: label.to_string(),
+            label,
+            filter_text,
             detail,
-            insert_text: plain_insert(insert_text, label),
+            documentation,
+            insert_text,
+            kind,
             edit,
+            raw_resolve,
         });
     }
     entries
 }
 
-fn parse_publish_diagnostics(params: &Value) -> Vec<Diagnostic> {
+/// Filters and ranks `entries` against `prefix` in-place into `out_indices` with zero per-item
+/// heap allocations. Exact & case-sensitive prefix matches (`"prin"` -> `"print"`) always rank
+/// ahead of underscore-prefixed symbols and fuzzy subsequence matches.
+pub fn filter_completion_indices(
+    entries: &[CompletionEntry],
+    prefix: &str,
+    out_indices: &mut Vec<usize>,
+) {
+    out_indices.clear();
+    if prefix.is_empty() {
+        out_indices.extend(0..entries.len());
+        return;
+    }
+    let prefix_lower = prefix.to_ascii_lowercase();
+    let mut scored: Vec<((u8, usize, usize), usize)> = Vec::with_capacity(entries.len().min(128));
+    for (index, entry) in entries.iter().enumerate() {
+        let key = if entry.filter_text.is_empty() {
+            entry.label.as_str()
+        } else {
+            entry.filter_text.as_str()
+        };
+        if let Some(rank) = score_completion_key(key, prefix, &prefix_lower) {
+            scored.push((rank, index));
+        }
+    }
+    scored.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    out_indices.extend(scored.into_iter().map(|(_, index)| index));
+}
+
+fn score_completion_key(key: &str, prefix: &str, prefix_lower: &str) -> Option<(u8, usize, usize)> {
+    let leading_underscores = key.bytes().take_while(|&b| b == b'_').count();
+    if key == prefix {
+        return Some((0, 0, key.len()));
+    }
+    if key.eq_ignore_ascii_case(prefix) {
+        return Some((1, 0, key.len()));
+    }
+    if key.starts_with(prefix) {
+        return Some((2, leading_underscores, key.len()));
+    }
+    if key.len() >= prefix.len()
+        && key.is_char_boundary(prefix.len())
+        && key[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        return Some((3, leading_underscores, key.len()));
+    }
+    if prefix.is_ascii() && key.is_ascii() {
+        let kb = key.as_bytes();
+        let pb = prefix_lower.as_bytes();
+        if pb.len() > kb.len() {
+            return None;
+        }
+        // Check contiguous case-insensitive substring first.
+        for start in 0..=(kb.len() - pb.len()) {
+            if kb[start..start + pb.len()].eq_ignore_ascii_case(pb) {
+                return Some((4, leading_underscores * 16 + start, key.len()));
+            }
+        }
+        // Subsequence match.
+        let mut p_idx = 0usize;
+        let mut first_pos = 0usize;
+        for (k_idx, &b) in kb.iter().enumerate() {
+            if b.to_ascii_lowercase() == pb[p_idx] {
+                if p_idx == 0 {
+                    first_pos = k_idx;
+                }
+                p_idx += 1;
+                if p_idx == pb.len() {
+                    let span = k_idx.saturating_sub(first_pos);
+                    return Some((5, leading_underscores * 32 + first_pos + span, key.len()));
+                }
+            }
+        }
+        return None;
+    }
+
+    let key_lower = key.to_lowercase();
+    if let Some(pos) = key_lower.find(prefix_lower) {
+        return Some((4, leading_underscores * 16 + pos, key.len()));
+    }
+    let mut needle = prefix_lower.chars();
+    let mut current = needle.next()?;
+    let mut gaps = 0usize;
+    for ch in key_lower.chars() {
+        if ch == current {
+            match needle.next() {
+                Some(next) => current = next,
+                None => return Some((5, leading_underscores * 32 + gaps, key.len())),
+            }
+        } else {
+            gaps += 1;
+        }
+    }
+    None
+}
+
+pub fn extract_documentation(value: &Value) -> Option<String> {
+    let raw = match value {
+        Value::String(s) => s.clone(),
+        Value::Object(map) => {
+            if let Some(v) = map.get("value").and_then(Value::as_str) {
+                v.to_string()
+            } else {
+                return None;
+            }
+        }
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().filter_map(extract_documentation).collect();
+            if parts.is_empty() {
+                return None;
+            }
+            parts.join("\n\n")
+        }
+        _ => return None,
+    };
+    let cleaned = clean_markdown(&raw);
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn clean_markdown(raw: &str) -> String {
+    let mut lines = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            continue;
+        }
+        if trimmed == "---" {
+            if !lines.last().is_some_and(|prev: &String| prev.is_empty()) {
+                lines.push(String::new());
+            }
+            continue;
+        }
+        let unescaped = line
+            .replace("\\_", "_")
+            .replace("\\*", "*")
+            .replace("&nbsp;", " ");
+        lines.push(unescaped);
+    }
+    lines.join("\n").trim().to_string()
+}
+
+pub fn parse_hover(result: &Value) -> Option<HoverInfo> {
+    if result.is_null() {
+        return None;
+    }
+    let contents = result.get("contents").and_then(extract_documentation)?;
+    let range = result.get("range").and_then(|r| {
+        let start = r.get("start")?;
+        let end = r.get("end")?;
+        Some((
+            start.get("line")?.as_u64()? as u32,
+            start.get("character")?.as_u64()? as u32,
+            end.get("line")?.as_u64()? as u32,
+            end.get("character")?.as_u64()? as u32,
+        ))
+    });
+    Some(HoverInfo { contents, range })
+}
+
+pub fn parse_signature_help(result: &Value) -> Option<SignatureHelpInfo> {
+    if result.is_null() {
+        return None;
+    }
+    let signatures = result.get("signatures")?.as_array()?;
+    if signatures.is_empty() {
+        return None;
+    }
+    let active_sig = result
+        .get("activeSignature")
+        .and_then(Value::as_u64)
+        .map(|i| i as usize)
+        .unwrap_or(0)
+        .min(signatures.len() - 1);
+    let sig = &signatures[active_sig];
+    let label = sig.get("label")?.as_str()?.trim().to_string();
+    if label.is_empty() {
+        return None;
+    }
+    let documentation = sig.get("documentation").and_then(extract_documentation);
+    let parameters = sig
+        .get("parameters")
+        .and_then(Value::as_array)
+        .map(|params| {
+            params
+                .iter()
+                .filter_map(|p| {
+                    if let Some(s) = p.get("label").and_then(Value::as_str) {
+                        Some(s.to_string())
+                    } else if let Some(arr) = p.get("label").and_then(Value::as_array) {
+                        let start = arr.first()?.as_u64()? as usize;
+                        let end = arr.get(1)?.as_u64()? as usize;
+                        label.get(start..end).map(str::to_string)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let active_parameter = sig
+        .get("activeParameter")
+        .or_else(|| result.get("activeParameter"))
+        .and_then(Value::as_u64)
+        .map(|i| i as usize);
+    Some(SignatureHelpInfo {
+        label,
+        documentation,
+        parameters,
+        active_parameter,
+    })
+}
+
+pub fn parse_definition(result: &Value) -> Option<LocationTarget> {
+    if result.is_null() {
+        return None;
+    }
+    if result.is_object() {
+        return parse_single_location(result);
+    }
+    let items = result.as_array()?;
+    items.iter().find_map(parse_single_location)
+}
+
+fn parse_single_location(item: &Value) -> Option<LocationTarget> {
+    if let Some(uri) = item.get("uri").and_then(Value::as_str) {
+        let start = item.get("range")?.get("start")?;
+        return Some(LocationTarget {
+            uri: uri.to_string(),
+            line: start.get("line")?.as_u64()? as u32,
+            character: start.get("character")?.as_u64()? as u32,
+        });
+    }
+    if let Some(target_uri) = item.get("targetUri").and_then(Value::as_str) {
+        let range = item
+            .get("targetSelectionRange")
+            .or_else(|| item.get("targetRange"))?;
+        let start = range.get("start")?;
+        return Some(LocationTarget {
+            uri: target_uri.to_string(),
+            line: start.get("line")?.as_u64()? as u32,
+            character: start.get("character")?.as_u64()? as u32,
+        });
+    }
+    None
+}
+
+pub fn parse_publish_diagnostics(params: &Value) -> Vec<Diagnostic> {
     let Some(items) = params.get("diagnostics").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -590,6 +1144,7 @@ fn read_stdout(
     stdin: Arc<Mutex<std::process::ChildStdin>>,
     tx: mpsc::Sender<Incoming>,
     settings: Arc<Value>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
     let mut reader = BufReader::new(stdout);
     loop {
@@ -597,6 +1152,9 @@ fn read_stdout(
             Ok(body) => body,
             Err(_) => {
                 let _ = tx.send(Incoming::Closed);
+                if let Some(wake) = &wake {
+                    wake();
+                }
                 break;
             }
         };
@@ -621,15 +1179,25 @@ fn read_stdout(
                     };
                     if write_message(&stdin, &response).is_err() {
                         let _ = tx.send(Incoming::Closed);
+                        if let Some(wake) = &wake {
+                            wake();
+                        }
                         break;
                     }
                     continue;
                 }
             }
+            let should_wake =
+                method == "textDocument/publishDiagnostics" || method == "window/showMessage";
             let _ = tx.send(Incoming::Notification {
                 method: method.to_string(),
                 params: value.get("params").cloned().unwrap_or(Value::Null),
             });
+            if should_wake {
+                if let Some(wake) = &wake {
+                    wake();
+                }
+            }
         } else if let Some(id) = value.get("id").and_then(Value::as_i64) {
             if let Some(error) = value.get("error") {
                 let _ = tx.send(Incoming::Error {
@@ -645,6 +1213,9 @@ fn read_stdout(
                     id,
                     result: value.get("result").cloned().unwrap_or(Value::Null),
                 });
+            }
+            if let Some(wake) = &wake {
+                wake();
             }
         }
     }
@@ -681,7 +1252,11 @@ fn server_request_result(method: &str, params: Option<&Value>, settings: &Value)
     }
 }
 
-fn read_stderr(stderr: std::process::ChildStderr, tx: mpsc::Sender<Incoming>) {
+fn read_stderr(
+    stderr: std::process::ChildStderr,
+    tx: mpsc::Sender<Incoming>,
+    _wake: Option<Arc<dyn Fn() + Send + Sync>>,
+) {
     let reader = BufReader::new(stderr);
     for line in reader.lines() {
         match line {
@@ -815,5 +1390,80 @@ mod tests {
         let result = server_request_result("workspace/configuration", Some(&params), &settings).unwrap();
         assert_eq!(result[0]["environment"], "/venv/bin/python");
         assert!(result[1].is_null());
+    }
+
+    #[test]
+    fn filter_completions_ranks_print_first_for_prin_and_parses_docs_hover_and_definition() {
+        let list = json!([
+            {
+                "label": "_private_print_helper(x)",
+                "insertText": "_private_print_helper",
+                "kind": 3
+            },
+            {
+                "label": "PendingDeprecationWarning",
+                "insertText": "PendingDeprecationWarning",
+                "kind": 7
+            },
+            {
+                "label": "print(*values, sep=' ', end='\\n')",
+                "insertText": "print",
+                "kind": 3,
+                "detail": "builtin function",
+                "documentation": {
+                    "kind": "markdown",
+                    "value": "```python\nprint(*values, sep=' ', end='\\n')\n```\n---\nPrints the values to a stream."
+                }
+            }
+        ]);
+        let entries = parse_completions(&list);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[2].kind, CompletionKind::Function);
+        assert!(entries[2].kind.is_callable());
+        assert_eq!(entries[2].filter_text, "print");
+        assert!(entries[2]
+            .documentation
+            .as_deref()
+            .unwrap()
+            .contains("Prints the values to a stream."));
+
+        let mut indices = Vec::new();
+        filter_completion_indices(&entries, "prin", &mut indices);
+        assert_eq!(entries[indices[0]].insert_text, "print");
+
+        let hover = parse_hover(&json!({
+            "contents": { "kind": "markdown", "value": "```python\ndef now(tz=None) -> datetime\n```\nReturns new datetime." },
+            "range": { "start": { "line": 3, "character": 9 }, "end": { "line": 3, "character": 12 } }
+        }))
+        .unwrap();
+        assert!(hover.contents.contains("def now(tz=None) -> datetime"));
+        assert_eq!(hover.range, Some((3, 9, 3, 12)));
+
+        let sig = parse_signature_help(&json!({
+            "signatures": [{
+                "label": "timedelta(days: float = 0, seconds: float = 0)",
+                "documentation": "Difference between two datetime values.",
+                "parameters": [
+                    { "label": [10, 25] },
+                    { "label": "seconds: float = 0" }
+                ]
+            }],
+            "activeSignature": 0,
+            "activeParameter": 1
+        }))
+        .unwrap();
+        assert_eq!(sig.parameters[0], "days: float = 0");
+        assert_eq!(sig.active_parameter, Some(1));
+
+        let loc = parse_definition(&json!([
+            {
+                "targetUri": "file:///usr/lib/python3/datetime.py",
+                "targetRange": { "start": { "line": 500, "character": 0 }, "end": { "line": 550, "character": 0 } },
+                "targetSelectionRange": { "start": { "line": 501, "character": 6 }, "end": { "line": 501, "character": 15 } }
+            }
+        ]))
+        .unwrap();
+        assert_eq!(loc.uri, "file:///usr/lib/python3/datetime.py");
+        assert_eq!((loc.line, loc.character), (501, 6));
     }
 }

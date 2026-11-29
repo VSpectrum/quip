@@ -5,14 +5,23 @@
 //! A value under 1 means that steady rate stays under 1% CPU.
 
 use std::fs;
+use std::io::Cursor;
 use std::time::Instant;
 
 use quip_core::Document;
+use quip_extensions::{resolve_lsp_command, LspResolveContext, DEFAULT_LOCAL_LSP_DIR};
+use quip_lsp::{
+    encode_message, filter_completion_indices, parse_completions, parse_completions_owned,
+    parse_definition, parse_hover, parse_publish_diagnostics, parse_signature_help, read_message,
+    uri_to_path,
+};
 use quip_project::{fuzzy, make_fixture, FileTree};
 use quip_syntax::{HighlightSpan, SyntaxEngine};
+use serde_json::json;
 
 pub const SIZES: &[usize] = &[4_000, 64_000, 256_000, 1_000_000];
 pub const WORKSPACE_FILES: &[usize] = &[50, 500, 2_000, 4_000];
+pub const LSP_COUNTS: &[usize] = &[50, 200, 500];
 pub const LANGUAGES: &[&str] = &["plain", "rust", "python", "json", "markdown", "unicode"];
 pub const MAX_CPU_PCT: f64 = 1.0;
 
@@ -233,6 +242,7 @@ pub fn run_suite(print_csv: bool) -> Vec<Sample> {
     }
 
     run_workspace_benchmarks(&mut results, print_csv);
+    run_lsp_benchmarks(&mut results, print_csv);
     results
 }
 
@@ -325,6 +335,194 @@ fn run_workspace_benchmarks(results: &mut Vec<Sample>, print_csv: bool) {
 
         let _ = fs::remove_dir_all(&root);
     }
+}
+
+fn run_lsp_benchmarks(results: &mut Vec<Sample>, print_csv: bool) {
+    for &item_count in LSP_COUNTS {
+        let mut raw_items = Vec::with_capacity(item_count);
+        for idx in 0..item_count {
+            if idx == item_count / 2 {
+                raw_items.push(json!({
+                    "label": "print(*values, sep=' ', end='\\n', file=None, flush=False)",
+                    "insertText": "print",
+                    "filterText": "print",
+                    "kind": 3,
+                    "detail": "builtin function",
+                    "documentation": {
+                        "kind": "markdown",
+                        "value": "```python\nprint(*values, sep=' ', end='\\n')\n```\n---\nPrints the values to a stream, or to sys.stdout by default."
+                    }
+                }));
+            } else {
+                raw_items.push(json!({
+                    "label": format!("datetime_helper_{idx}(tz=None)"),
+                    "insertText": format!("datetime_helper_{idx}"),
+                    "filterText": format!("datetime_helper_{idx}"),
+                    "kind": if idx % 3 == 0 { 3 } else { 6 },
+                    "detail": "datetime module",
+                }));
+            }
+        }
+        let completion_payload = json!({
+            "isIncomplete": false,
+            "items": raw_items
+        });
+        let payload_bytes = serde_json::to_vec(&completion_payload).expect("serialize");
+
+        // 1. JSON-RPC Content-Length framing encode + decode round-trip.
+        let frame_us = repeat(15, || {
+            let framed = encode_message(&payload_bytes);
+            let mut cursor = Cursor::new(framed);
+            let body = read_message(&mut cursor).expect("frame");
+            std::hint::black_box(body.len());
+        });
+        record(
+            results,
+            print_csv,
+            "lsp_frame_roundtrip",
+            "lsp",
+            item_count,
+            frame_us,
+        );
+
+        // 2. JSON parse + CompletionEntry extraction (labels, kinds, docs).
+        let parse_us = repeat(11, || {
+            let val: serde_json::Value = serde_json::from_slice(&payload_bytes).expect("json");
+            let entries = parse_completions_owned(val);
+            std::hint::black_box(entries.len());
+        });
+        record(
+            results,
+            print_csv,
+            "lsp_parse_completions",
+            "lsp",
+            item_count,
+            parse_us,
+        );
+
+        // 3. Live keystroke completion filtering & ranking (`"prin"` -> `"print"` + `"helper_1"`).
+        let entries = parse_completions(&completion_payload);
+        let mut indices = Vec::with_capacity(entries.len());
+        let filter_us = repeat(25, || {
+            filter_completion_indices(&entries, "prin", &mut indices);
+            assert_eq!(entries[indices[0]].insert_text, "print");
+            filter_completion_indices(&entries, "helper_1", &mut indices);
+            std::hint::black_box(indices.len());
+        });
+        record(
+            results,
+            print_csv,
+            "lsp_filter_completions",
+            "lsp",
+            item_count,
+            filter_us,
+        );
+
+        // 4. Hover markdown docs + SignatureHelp + Go-to-Definition LocationLink parsing.
+        let hover_val = json!({
+            "contents": {
+                "kind": "markdown",
+                "value": "```python\ndef timedelta(days: float = 0, seconds: float = 0, microseconds: float = 0) -> timedelta\n```\n---\nRepresent the difference between two datetime objects."
+            },
+            "range": { "start": { "line": 12, "character": 8 }, "end": { "line": 12, "character": 17 } }
+        });
+        let sig_val = json!({
+            "signatures": [{
+                "label": "print(*values: object, sep: str | None = ' ', end: str | None = '\\n')",
+                "documentation": "Prints the values to a stream, or to sys.stdout by default.",
+                "parameters": [
+                    { "label": "*values: object" },
+                    { "label": "sep: str | None = ' '" },
+                    { "label": "end: str | None = '\\n'" }
+                ]
+            }],
+            "activeSignature": 0,
+            "activeParameter": 0
+        });
+        let def_val = json!([{
+            "targetUri": "file:///Library/Frameworks/Python.framework/Versions/3.12/lib/python3.12/datetime.py",
+            "targetRange": { "start": { "line": 620, "character": 0 }, "end": { "line": 690, "character": 0 } },
+            "targetSelectionRange": { "start": { "line": 621, "character": 6 }, "end": { "line": 621, "character": 15 } }
+        }]);
+        let docs_def_us = repeat(25, || {
+            let h = parse_hover(&hover_val).expect("hover");
+            let s = parse_signature_help(&sig_val).expect("sig");
+            let d = parse_definition(&def_val).expect("def");
+            let p = uri_to_path(&d.uri).expect("uri");
+            std::hint::black_box((h.contents.len(), s.parameters.len(), p));
+        });
+        record(
+            results,
+            print_csv,
+            "lsp_hover_sig_def",
+            "lsp",
+            item_count,
+            docs_def_us,
+        );
+
+        // 5. PublishDiagnostics parsing + UTF-16 document coordinate mapping.
+        let diag_src = generate("python", 64_000);
+        let diag_doc = Document::from_text(&diag_src);
+        let raw_diags: Vec<_> = (0..item_count)
+            .map(|i| {
+                let line = (i * 2) as u32;
+                json!({
+                    "range": {
+                        "start": { "line": line, "character": 4 },
+                        "end": { "line": line, "character": 12 }
+                    },
+                    "severity": 2,
+                    "source": "pylsp",
+                    "message": format!("unused variable value_{i}")
+                })
+            })
+            .collect();
+        let diag_params = json!({
+            "uri": "file:///workspace/main.py",
+            "diagnostics": raw_diags
+        });
+        let diag_us = repeat(11, || {
+            let parsed = parse_publish_diagnostics(&diag_params);
+            let mut sum = 0usize;
+            for d in &parsed {
+                sum += diag_doc.offset_from_lsp(d.start_line, d.start_utf16);
+            }
+            std::hint::black_box(sum);
+        });
+        record(
+            results,
+            print_csv,
+            "lsp_publish_diagnostics",
+            "lsp",
+            item_count,
+            diag_us,
+        );
+    }
+
+    // 6. Local (.lsp) -> Global -> Python venv -> PATH resolution benchmark.
+    let bench_dir =
+        std::env::temp_dir().join(format!("quip-bench-lsp-resolve-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&bench_dir);
+    let local_bin = bench_dir.join("proj/.lsp/bin/pylsp");
+    fs::create_dir_all(local_bin.parent().unwrap()).unwrap();
+    fs::write(&local_bin, "").unwrap();
+    let proj = bench_dir.join("proj");
+    let empty_path = std::ffi::OsString::new();
+    let resolve_us = repeat(25, || {
+        let ctx = LspResolveContext {
+            project_folder: Some(&proj),
+            local_lsp_dir: DEFAULT_LOCAL_LSP_DIR,
+            override_path: None,
+            global_lsp_dir: "~/Library/Application Support/Quip/lsp",
+            bundled_venv_server: None,
+            path_env: Some(&empty_path),
+            home_dir: Some(&bench_dir),
+        };
+        let r = resolve_lsp_command("python", "pylsp", &ctx).expect("resolved");
+        std::hint::black_box(r.executable);
+    });
+    record(results, print_csv, "lsp_resolve_path", "lsp", 1, resolve_us);
+    let _ = fs::remove_dir_all(&bench_dir);
 }
 
 fn generate(language: &str, bytes: usize) -> String {

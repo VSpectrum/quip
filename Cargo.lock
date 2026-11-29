@@ -2771,8 +2771,11 @@ name = "quip-bench"
 version = "0.1.0"
 dependencies = [
  "quip-core",
+ "quip-extensions",
+ "quip-lsp",
  "quip-project",
  "quip-syntax",
+ "serde_json",
 ]
 
 [[package]]

@@ -38,6 +38,8 @@ pub enum Command {
     FindPrev,
     GoToFile,
     GoToLine,
+    GoToDefinition,
+    ShowHover,
     CommandPalette,
     OpenSettings,
     OpenLanguageServers,
@@ -82,9 +84,15 @@ pub fn dismiss_layers(
     }
     if let Some(view) = view {
         if view.completion_open {
-            view.completion_open = false;
-            view.pending_epoch = 0;
-            view.want_completion = false;
+            view.close_completions();
+            return true;
+        }
+        if view.signature_help.is_some() {
+            view.signature_help = None;
+            return true;
+        }
+        if view.hover_info.is_some() {
+            view.hover_info = None;
             return true;
         }
     }
@@ -108,6 +116,7 @@ pub fn edit_document(
     doc: &mut Document,
     view: &mut ViewState,
     auto_close_braces: bool,
+    has_lsp: bool,
     now: f64,
 ) {
     let input_mods = ui.input(|input| input.modifiers);
@@ -119,6 +128,7 @@ pub fn edit_document(
         match event {
             Event::Paste(text) => {
                 doc.insert_at_caret(text);
+                view.close_completions();
                 changed = true;
             }
             Event::Copy => {
@@ -130,6 +140,7 @@ pub fn edit_document(
                 if doc.has_selection() {
                     ui.ctx().copy_text(doc.selected_text());
                     doc.insert_at_caret("");
+                    view.close_completions();
                     changed = true;
                 }
             }
@@ -138,14 +149,64 @@ pub fn edit_document(
                     quip_core::TypeOutcome::Edited => {
                         changed = true;
                         if text.ends_with('.') || text.ends_with(':') {
-                            view.want_completion = true;
+                            if has_lsp {
+                                view.entries.clear();
+                                view.filtered_indices.clear();
+                                view.completion_anchor = Some(doc.caret());
+                                view.want_completion = true;
+                                view.completion_immediate = true;
+                                view.accept_on_arrival = false;
+                                view.resolved_raw_index = None;
+                            }
+                        } else if text.ends_with('(') || text.ends_with(',') {
+                            view.close_completions();
+                            if has_lsp {
+                                view.want_signature_help = true;
+                                view.signature_line = Some(doc.line_of(doc.caret()));
+                            }
+                        } else if text.ends_with(')') {
+                            view.close_completions();
+                            view.signature_help = None;
+                        } else if has_lsp
+                            && !text.is_empty()
+                            && text.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+                        {
+                            let caret = doc.caret();
+                            let (start, prefix) = crate::editor::word_prefix_at(doc, caret);
+                            let after_dot = start > 0 && doc.char_at(start - 1) == Some('.');
+                            let valid_start = prefix
+                                .chars()
+                                .next()
+                                .is_some_and(|ch| ch.is_alphabetic() || ch == '_');
+                            if valid_start || after_dot {
+                                if !view.entries.is_empty() && view.completion_anchor == Some(start)
+                                {
+                                    view.refilter_completions(doc);
+                                    if view.filtered_indices.is_empty() {
+                                        view.want_completion = true;
+                                        view.completion_immediate = true;
+                                    }
+                                } else {
+                                    view.entries.clear();
+                                    view.filtered_indices.clear();
+                                    view.completion_anchor = Some(start);
+                                    view.want_completion = true;
+                                    view.completion_immediate = true;
+                                    view.accept_on_arrival = false;
+                                    view.resolved_raw_index = None;
+                                }
+                            } else {
+                                view.close_completions();
+                            }
+                        } else {
+                            view.close_completions();
                         }
                     }
                     quip_core::TypeOutcome::Moved => {
                         moved = true;
-                        if view.completion_open {
-                            view.completion_open = false;
-                            view.pending_epoch = 0;
+                        view.close_completions();
+                        if text.ends_with(')') {
+                            view.signature_help = None;
                         }
                     }
                 }
@@ -165,21 +226,25 @@ pub fn edit_document(
                     || (mods.command && *key == Key::Y)
                 {
                     if doc.redo() {
+                        view.close_completions();
                         changed = true;
                     }
                     continue;
                 }
                 if mods.command && *key == Key::Z {
                     if doc.undo() {
+                        view.close_completions();
                         changed = true;
                     }
                     continue;
                 }
 
-                if view.completion_open && !view.entries.is_empty() {
+                if view.completion_open && !view.filtered_indices.is_empty() {
                     if *key == Key::ArrowDown {
-                        view.completion_index =
-                            (view.completion_index + 1).min(view.entries.len() - 1);
+                        let next = (view.completion_index + 1).min(view.filtered_indices.len() - 1);
+                        if next != view.completion_index {
+                            view.completion_index = next;
+                        }
                         continue;
                     }
                     if *key == Key::ArrowUp {
@@ -187,11 +252,16 @@ pub fn edit_document(
                         continue;
                     }
                     if *key == Key::Enter || *key == Key::Tab {
-                        if let Some(entry) = view.entries.get(view.completion_index).cloned() {
-                            crate::editor::apply_completion(doc, &entry);
-                            view.completion_open = false;
-                            view.entries.clear();
-                            view.pending_epoch = 0;
+                        let sel = view.completion_index.min(view.filtered_indices.len() - 1);
+                        let raw_idx = view.filtered_indices[sel];
+                        if let Some(entry) = view.entries.get(raw_idx).cloned() {
+                            let inside_call =
+                                crate::editor::apply_completion(doc, &entry, auto_close_braces);
+                            view.close_completions();
+                            if inside_call && has_lsp {
+                                view.want_signature_help = true;
+                                view.signature_line = Some(doc.line_of(doc.caret()));
+                            }
                             changed = true;
                         }
                         continue;
@@ -201,26 +271,82 @@ pub fn edit_document(
                 if *key == Key::Backspace {
                     doc.backspace_with_auto_close(auto_close_braces);
                     changed = true;
+                    if has_lsp && !view.entries.is_empty() {
+                        let caret = doc.caret();
+                        let (start, prefix) = crate::editor::word_prefix_at(doc, caret);
+                        let after_dot = caret > 0 && doc.char_at(caret - 1) == Some('.');
+                        if view.completion_anchor == Some(start) && (!prefix.is_empty() || after_dot)
+                        {
+                            view.refilter_completions(doc);
+                        } else {
+                            view.close_completions();
+                        }
+                    } else {
+                        view.close_completions();
+                    }
                 } else if *key == Key::Delete {
                     doc.delete_forward();
+                    view.close_completions();
                     changed = true;
                 } else if *key == Key::Enter {
                     doc.insert_newline_with_auto_close(auto_close_braces);
+                    view.close_completions();
+                    view.signature_help = None;
                     changed = true;
                 } else if *key == Key::Tab {
+                    if !mods.shift && !doc.has_selection() && has_lsp {
+                        let caret = doc.caret();
+                        let (start, prefix) = crate::editor::word_prefix_at(doc, caret);
+                        let after_dot = caret > 0 && doc.char_at(caret - 1) == Some('.');
+                        let valid_ident = prefix
+                            .chars()
+                            .next()
+                            .is_some_and(|ch| ch.is_alphabetic() || ch == '_');
+                        if valid_ident || after_dot {
+                            if !view.entries.is_empty() && view.completion_anchor == Some(start) {
+                                view.refilter_completions(doc);
+                                if let Some(&raw_idx) = view.filtered_indices.first() {
+                                    if let Some(entry) = view.entries.get(raw_idx).cloned() {
+                                        let inside_call = crate::editor::apply_completion(
+                                            doc,
+                                            &entry,
+                                            auto_close_braces,
+                                        );
+                                        view.close_completions();
+                                        if inside_call {
+                                            view.want_signature_help = true;
+                                            view.signature_line = Some(doc.line_of(doc.caret()));
+                                        }
+                                        changed = true;
+                                        continue;
+                                    }
+                                }
+                            }
+                            view.completion_anchor = Some(start);
+                            view.want_completion = true;
+                            view.completion_immediate = true;
+                            view.accept_on_arrival = true;
+                            continue;
+                        }
+                    }
                     doc.indent(mods.shift);
                     changed = true;
                 } else if mods.ctrl && !mods.command && *key == Key::Space {
+                    let (start, _) = crate::editor::word_prefix_at(doc, doc.caret());
                     view.entries.clear();
+                    view.filtered_indices.clear();
+                    view.completion_anchor = Some(start);
                     view.want_completion = true;
                     view.completion_immediate = true;
                     view.explicit = true;
+                    view.accept_on_arrival = false;
                     view.completion_open = false;
+                    view.resolved_raw_index = None;
                 } else if move_caret_key(doc, *key, *mods, view.page_lines.max(1)) {
                     moved = true;
-                    if view.completion_open {
-                        view.completion_open = false;
-                        view.pending_epoch = 0;
+                    view.close_completions();
+                    if view.signature_line != Some(doc.line_of(doc.caret())) {
+                        view.signature_help = None;
                     }
                 }
             }
@@ -229,11 +355,12 @@ pub fn edit_document(
     }
 
     if changed {
+        view.hover_info = None;
+        view.hover_candidate = None;
         after_edit(view, doc, now);
-        if view.completion_open {
-            view.want_completion = true;
-        }
     } else if moved {
+        view.hover_info = None;
+        view.hover_candidate = None;
         view.ensure_caret = true;
         view.solid_caret_until = now + 0.6;
     }

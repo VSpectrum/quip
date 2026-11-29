@@ -106,7 +106,21 @@ pub fn language_server_settings(interpreter: &PythonInterpreter) -> Value {
     json!({
         "pylsp": {
             "plugins": {
-                "jedi": { "environment": python }
+                "jedi": { "environment": python },
+                "jedi_completion": {
+                    "enabled": true,
+                    "include_params": false,
+                    "resolve_at_most": 5
+                },
+                "jedi_definition": {
+                    "enabled": true,
+                    "follow_imports": true,
+                    "follow_builtin_imports": true,
+                    "follow_builtin_definitions": true
+                },
+                "jedi_hover": { "enabled": true },
+                "jedi_signature_help": { "enabled": true },
+                "preload": { "enabled": true }
             }
         },
         "python": python_section,

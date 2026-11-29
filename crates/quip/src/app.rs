@@ -23,7 +23,7 @@ use quip_extensions::{
     language_server_settings, resolve_lsp_command, FeatureHost, FeatureManifest, LspResolveContext,
     PythonInterpreter,
 };
-use quip_lsp::{CompletionEntry, LspClient, LspLaunch, LspStatus};
+use quip_lsp::{CompletionEntry, LocationTarget, LspClient, LspLaunch, LspStatus};
 use quip_syntax::{SyntaxEngine, SyntaxTree};
 use egui::{Frame, Id, Margin, Panel, Stroke};
 
@@ -333,7 +333,7 @@ impl QuipApp {
     }
 
     fn pump(&mut self, ctx: &egui::Context, now: f64) {
-        self.poll_services(ctx);
+        self.poll_services(now);
         if let Some(index) = self.tabs.get(self.active).map(|_| self.active) {
             self.refresh_syntax(index);
         }
@@ -347,11 +347,11 @@ impl QuipApp {
             .values()
             .any(|client| matches!(client.status(), LspStatus::Starting))
         {
-            ctx.request_repaint_after(Duration::from_millis(40));
+            ctx.request_repaint_after(Duration::from_millis(25));
         }
     }
 
-    fn poll_services(&mut self, ctx: &egui::Context) {
+    fn poll_services(&mut self, now: f64) {
         let keys: Vec<_> = self.services.clients.keys().cloned().collect();
         let mut outputs = Vec::new();
         for key in keys {
@@ -360,6 +360,7 @@ impl QuipApp {
             }
         }
         let epoch = self.services.completion_epoch;
+        let auto_close = self.settings.auto_close_braces;
         for output in outputs {
             for (uri, diagnostics) in output.diagnostics {
                 if let Some(path) = quip_lsp::uri_to_path(&uri) {
@@ -367,10 +368,41 @@ impl QuipApp {
                 }
             }
             if let Some(entries) = output.completions {
-                self.apply_completions(entries, epoch);
+                self.apply_completions(entries, epoch, auto_close, now);
             }
-            if !output.log.is_empty() {
-                ctx.request_repaint();
+            if let Some((label, detail, docs)) = output.resolved_completion {
+                self.apply_resolved_completion(&label, detail, docs);
+            }
+            if let Some(hover_opt) = output.hover {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    match hover_opt {
+                        Some(info) => {
+                            let rect = tab.view.hover_anchor_rect.take().unwrap_or_else(|| {
+                                let pos = tab
+                                    .view
+                                    .last_caret_pos
+                                    .unwrap_or(egui::pos2(120.0, 96.0));
+                                egui::Rect::from_min_size(pos, egui::vec2(24.0, 20.0))
+                            });
+                            tab.view.hover_info = Some((info, rect));
+                        }
+                        None => {
+                            tab.view.hover_anchor_rect = None;
+                            tab.view.hover_info = None;
+                        }
+                    }
+                }
+            }
+            if let Some(sig_opt) = output.signature_help {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.view.signature_help = sig_opt;
+                }
+            }
+            if let Some(def_opt) = output.definition {
+                match def_opt {
+                    Some(target) => self.jump_to_location(target, now),
+                    None => self.note = "No definition found".to_string(),
+                }
             }
         }
         while let Ok(done) = self.services.linter_rx.try_recv() {
@@ -383,26 +415,112 @@ impl QuipApp {
         }
     }
 
-    fn apply_completions(&mut self, entries: Vec<CompletionEntry>, epoch: u64) {
+    fn apply_completions(
+        &mut self,
+        entries: Vec<CompletionEntry>,
+        epoch: u64,
+        auto_close_braces: bool,
+        now: f64,
+    ) {
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
         if tab.view.pending_epoch == 0 || tab.view.pending_epoch != epoch {
             return;
         }
+        tab.view.pending_epoch = 0;
         let explicit = tab.view.explicit;
+        let accept_now = tab.view.accept_on_arrival;
         tab.view.explicit = false;
+        tab.view.accept_on_arrival = false;
+        tab.view.resolved_raw_index = None;
+        tab.view.want_resolve_index = None;
+
         if entries.is_empty() {
-            tab.view.completion_open = false;
-            tab.view.entries.clear();
+            tab.view.close_completions();
             if explicit {
                 self.note = "No completions".to_string();
             }
             return;
         }
         tab.view.entries = entries;
-        tab.view.completion_index = 0;
-        tab.view.completion_open = true;
+        tab.view.refilter_completions(&tab.doc);
+
+        if accept_now {
+            if let Some(&raw_idx) = tab.view.filtered_indices.first() {
+                if let Some(entry) = tab.view.entries.get(raw_idx).cloned() {
+                    let inside_call =
+                        editor::apply_completion(&mut tab.doc, &entry, auto_close_braces);
+                    tab.view.close_completions();
+                    tab.view.ensure_caret = true;
+                    tab.view.solid_caret_until = now + 0.6;
+                    tab.view.columns_revision = u64::MAX;
+                    if inside_call {
+                        tab.view.want_signature_help = true;
+                        tab.view.signature_line = Some(tab.doc.line_of(tab.doc.caret()));
+                    }
+                    return;
+                }
+            }
+        }
+
+        if tab.view.filtered_indices.is_empty() && explicit {
+            self.note = "No completions".to_string();
+        }
+    }
+
+    fn apply_resolved_completion(
+        &mut self,
+        label: &str,
+        detail: Option<String>,
+        docs: Option<String>,
+    ) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        for entry in &mut tab.view.entries {
+            if entry.label == label {
+                if let Some(d) = detail.as_ref() {
+                    entry.detail = Some(d.clone());
+                }
+                if let Some(doc) = docs.as_ref() {
+                    entry.documentation = Some(doc.clone());
+                }
+                entry.raw_resolve = None;
+            }
+        }
+    }
+
+    fn jump_to_location(&mut self, target: LocationTarget, now: f64) {
+        let Some(path) = quip_lsp::uri_to_path(&target.uri) else {
+            self.note = "Could not open definition URI".to_string();
+            return;
+        };
+        self.open_path(path);
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            let offset = tab.doc.offset_from_lsp(target.line, target.character);
+            tab.doc.place(offset, false);
+            tab.view.ensure_caret = true;
+            tab.view.solid_caret_until = now + 0.6;
+            tab.view.close_completions();
+            tab.view.hover_info = None;
+            tab.view.hover_candidate = None;
+        }
+    }
+
+    fn tab_has_lsp(&self, index: usize) -> bool {
+        let Some(tab) = self.tabs.get(index) else {
+            return false;
+        };
+        if tab.path.is_none() || tab.lsp_command.is_none() {
+            return false;
+        }
+        if let Some(key) = tab_key(tab) {
+            if self.services.failed.contains_key(&key) {
+                return false;
+            }
+        }
+        true
     }
 
     fn replace_diagnostics(&mut self, path: &Path, origin: DiagnosticOrigin, diagnostics: Vec<Diagnostic>) {
@@ -796,7 +914,12 @@ impl QuipApp {
             if !self.services.failed.contains_key(&key)
                 && !self.services.clients.contains_key(&key)
             {
-                match launch_res.and_then(|launch| LspClient::spawn(&launch, &root)) {
+                let wake_ctx = ctx.clone();
+                let spawn_res = launch_res.and_then(|mut launch| {
+                    launch.wake = Some(std::sync::Arc::new(move || wake_ctx.request_repaint()));
+                    LspClient::spawn(&launch, &root)
+                });
+                match spawn_res {
                     Ok(client) => {
                         self.services.clients.insert(key, client);
                     }
@@ -830,9 +953,20 @@ impl QuipApp {
         let sent = self.tabs[index].sent_revision;
         let mut change_at = self.tabs[index].change_at;
         let want = self.tabs[index].view.want_completion;
+        let want_sig = self.tabs[index].view.want_signature_help;
+        let want_hover = self.tabs[index].view.want_hover_at;
+        let want_def = self.tabs[index].view.want_definition_at;
+        let resolve_item = self.tabs[index]
+            .view
+            .want_resolve_index
+            .and_then(|idx| self.tabs[index].view.entries.get(idx))
+            .and_then(|entry| entry.raw_resolve.clone());
+        let urgent_rpc = want || want_sig || want_hover.is_some() || want_def.is_some();
         let needs_save = self.tabs[index].needs_did_save;
         let position = self.tabs[index].doc.lsp_position(self.tabs[index].doc.caret());
-        let due = opened && revision != sent && (want || change_at.is_some_and(|time| now - time >= 0.08));
+        let due = opened
+            && revision != sent
+            && (urgent_rpc || change_at.is_some_and(|time| now - time >= 0.03));
         let needs_text = !opened || due || (needs_save && (sent == revision || due));
         let text = if needs_text {
             self.tabs[index].doc.text()
@@ -844,14 +978,19 @@ impl QuipApp {
         let mut sent = sent;
         let mut needs_save = needs_save;
         let mut want = want;
+        let mut want_sig = want_sig;
+        let mut want_hover = want_hover;
+        let mut want_def = want_def;
+        let mut resolved_sent = false;
         let mut requested = false;
+        let mut hover_rect_sent = None;
 
         {
             let Some(client) = self.services.clients.get_mut(&key) else {
                 return;
             };
             if !client.is_ready() {
-                ctx.request_repaint_after(Duration::from_millis(40));
+                ctx.request_repaint_after(Duration::from_millis(25));
                 return;
             }
             if !opened {
@@ -868,7 +1007,7 @@ impl QuipApp {
                     if change_at.is_none() {
                         change_at = Some(now);
                     }
-                    ctx.request_repaint_after(Duration::from_millis(90));
+                    ctx.request_repaint_after(Duration::from_millis(35));
                 }
             }
             if needs_save && sent == revision {
@@ -879,6 +1018,27 @@ impl QuipApp {
                 client.request_completion(&uri, position.0, position.1);
                 want = false;
                 requested = true;
+            }
+            if let Some(item) = resolve_item.as_ref() {
+                client.request_completion_resolve(item);
+                resolved_sent = true;
+            }
+            if want_sig && sent == revision {
+                client.request_signature_help(&uri, position.0, position.1);
+                want_sig = false;
+            }
+            if let Some((hl, hc, rect)) = want_hover {
+                if sent == revision {
+                    client.request_hover(&uri, hl, hc);
+                    hover_rect_sent = Some(rect);
+                    want_hover = None;
+                }
+            }
+            if let Some((dl, dc)) = want_def {
+                if sent == revision {
+                    client.request_definition(&uri, dl, dc);
+                    want_def = None;
+                }
             }
         }
 
@@ -894,10 +1054,18 @@ impl QuipApp {
         tab.change_at = change_at;
         tab.needs_did_save = needs_save;
         tab.view.want_completion = want;
+        tab.view.want_signature_help = want_sig;
+        tab.view.want_hover_at = want_hover;
+        tab.view.want_definition_at = want_def;
+        if resolved_sent {
+            tab.view.want_resolve_index = None;
+        }
+        if let Some(rect) = hover_rect_sent {
+            tab.view.hover_anchor_rect = Some(rect);
+        }
         if requested {
             tab.view.pending_epoch = epoch;
             tab.view.completion_immediate = false;
-            ctx.request_repaint_after(Duration::from_millis(30));
         }
     }
 
@@ -948,6 +1116,7 @@ impl QuipApp {
         }
         match target {
             FocusTarget::Editor => {
+                let has_lsp = self.tab_has_lsp(self.active);
                 let before = self.tabs.get(self.active).map(|tab| tab.doc.revision());
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     input::edit_document(
@@ -955,6 +1124,7 @@ impl QuipApp {
                         &mut tab.doc,
                         &mut tab.view,
                         self.settings.auto_close_braces,
+                        has_lsp,
                         now,
                     );
                 }
@@ -1061,6 +1231,28 @@ impl QuipApp {
             Command::GoToLine => {
                 self.settings_panel.close();
                 self.open_palette(PaletteMode::GoToLine, now);
+            }
+            Command::GoToDefinition => {
+                if !self.tab_has_lsp(self.active) {
+                    self.note = "Save the file or configure a language server to go to definition"
+                        .to_string();
+                } else if let Some(tab) = self.tabs.get_mut(self.active) {
+                    let pos = tab.doc.lsp_position(tab.doc.caret());
+                    tab.view.want_definition_at = Some(pos);
+                }
+            }
+            Command::ShowHover => {
+                if !self.tab_has_lsp(self.active) {
+                    self.note = "No language server active for documentation".to_string();
+                } else if let Some(tab) = self.tabs.get_mut(self.active) {
+                    let pos = tab.doc.lsp_position(tab.doc.caret());
+                    let caret_pt = tab
+                        .view
+                        .last_caret_pos
+                        .unwrap_or(egui::pos2(120.0, 96.0));
+                    let rect = egui::Rect::from_min_size(caret_pt, egui::vec2(24.0, 20.0));
+                    tab.view.want_hover_at = Some((pos.0, pos.1, rect));
+                }
             }
             Command::CommandPalette => {
                 self.settings_panel.close();
@@ -2137,6 +2329,8 @@ impl QuipApp {
             word_wrap: self.settings.word_wrap,
             line_separators: self.settings.line_separators,
             separator_color: self.settings.effective_separator_color(&colors),
+            auto_close_braces: self.settings.auto_close_braces,
+            has_lsp: self.tab_has_lsp(self.active),
         };
         let mut close_overlays = false;
         egui::CentralPanel::default()
@@ -2161,6 +2355,18 @@ impl QuipApp {
                 );
                 close_overlays = output.clicked;
             });
+        // Flush any LSP requests armed during `editor::show` (`⌘+Click`, hover, or doc resolve)
+        // immediately on the same frame so there is zero extra frame delay.
+        if let Some(tab) = self.tabs.get(self.active) {
+            if tab.view.want_definition_at.is_some()
+                || tab.view.want_hover_at.is_some()
+                || tab.view.want_resolve_index.is_some()
+                || tab.view.want_signature_help
+                || tab.view.want_completion
+            {
+                self.sync_one(self.active, now, ui.ctx());
+            }
+        }
         if close_overlays {
             self.palette.open = false;
             if self.settings_panel.recording.is_none() {
@@ -3454,6 +3660,343 @@ command = "quip-mock-pylsp"
                 .lsp_tool
                 .starts_with(override_bin.to_str().unwrap())
         );
+
+        app.services.clients.clear();
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lsp_tab_autocomplete_docs_hover_cmd_click_and_ui_perf_work_end_to_end() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let sandbox = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../target/quip-lsp-features-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&sandbox);
+        let project = sandbox.join("workspace");
+        fs::create_dir_all(&project).unwrap();
+
+        let helpers_py = project.join("helpers.py");
+        fs::write(
+            &helpers_py,
+            "# module header\n\ndef compute_delta(days: int = 1):\n    \"\"\"Compute delta.\"\"\"\n    return days\n",
+        )
+        .unwrap();
+        let main_py = project.join("main.py");
+        fs::write(&main_py, "compute_delta\n").unwrap();
+
+        let helpers_uri = quip_lsp::file_uri(&helpers_py.canonicalize().unwrap_or_else(|_| helpers_py.clone()));
+        let mock_server = project.join(".lsp/bin/quip-smart-lsp");
+        fs::create_dir_all(mock_server.parent().unwrap()).unwrap();
+        let server_py = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+
+DEF_URI = {helpers_uri:?}
+
+def read_msg():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        s = line.decode('utf-8', 'replace').strip()
+        if not s:
+            break
+        if s.lower().startswith('content-length:'):
+            length = int(s.split(':', 1)[1].strip())
+    if length is None:
+        return None
+    body = sys.stdin.buffer.read(length)
+    return json.loads(body.decode('utf-8'))
+
+def send(obj):
+    raw = json.dumps(obj).encode('utf-8')
+    hdr = f"Content-Length: {{len(raw)}}\r\n\r\n".encode('ascii')
+    sys.stdout.buffer.write(hdr + raw)
+    sys.stdout.buffer.flush()
+
+ITEMS = [
+    {{"label": f"sym_{{i}}(x)", "insertText": f"sym_{{i}}", "filterText": f"sym_{{i}}", "kind": 3, "detail": "helper"}}
+    for i in range(498)
+] + [
+    {{
+        "label": "print(*values, sep=' ', end='\\n')",
+        "insertText": "print",
+        "filterText": "print",
+        "kind": 3,
+        "detail": "builtin function"
+    }},
+    {{
+        "label": "now(tz=None)",
+        "insertText": "now",
+        "filterText": "now",
+        "kind": 2,
+        "detail": "datetime method",
+        "documentation": {{"kind": "markdown", "value": "Return new datetime representing current time."}}
+    }}
+]
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    mid = msg.get("id")
+    method = msg.get("method")
+    if mid is None:
+        continue
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"capabilities": {{}}}}}})
+    elif method == "textDocument/completion":
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"isIncomplete": False, "items": ITEMS}}}})
+    elif method == "completionItem/resolve":
+        params = msg.get("params", {{}})
+        params["documentation"] = {{"kind": "markdown", "value": "Prints the values to a stream, or to sys.stdout by default."}}
+        send({{"jsonrpc": "2.0", "id": mid, "result": params}})
+    elif method == "textDocument/signatureHelp":
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{
+            "signatures": [{{
+                "label": "print(*values: object, sep: str = ' ', end: str = '\\n')",
+                "documentation": "Prints the values to a stream.",
+                "parameters": [{{"label": "*values: object"}}, {{"label": "sep: str = ' '"}}]
+            }}],
+            "activeSignature": 0,
+            "activeParameter": 0
+        }}}})
+    elif method == "textDocument/hover":
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{
+            "contents": {{"kind": "markdown", "value": "```python\ndef compute_delta(days: int = 1) -> int\n```\nCompute delta."}}
+        }}}})
+    elif method == "textDocument/definition":
+        send({{"jsonrpc": "2.0", "id": mid, "result": [{{
+            "targetUri": DEF_URI,
+            "targetRange": {{"start": {{"line": 2, "character": 0}}, "end": {{"line": 4, "character": 0}}}},
+            "targetSelectionRange": {{"start": {{"line": 2, "character": 4}}, "end": {{"line": 2, "character": 17}}}}
+        }}]}})
+    else:
+        send({{"jsonrpc": "2.0", "id": mid, "result": None}})
+"#
+        );
+        fs::write(&mock_server, server_py).unwrap();
+        let mut perms = fs::metadata(&mock_server).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_server, perms).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = QuipApp::blank();
+        app.host
+            .load_str(
+                r#"
+id = "python"
+name = "Python"
+[language]
+id = "python"
+extensions = ["py"]
+[lsp]
+command = "quip-smart-lsp"
+"#,
+                quip_extensions::FeatureOrigin::Builtin,
+            )
+            .unwrap();
+
+        app.open_path(project.clone());
+        app.open_path(main_py.clone());
+
+        // Wait for mock LSP server to reach Ready.
+        for step in 0..200 {
+            let _ = ctx.run_ui(raw_input_at(0.1 + step as f64 * 0.01, Vec::new()), |ui| {
+                app.step(ui)
+            });
+            if app.server_label(app.active) == "quip-smart-lsp" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.server_label(app.active), "quip-smart-lsp");
+
+        // 1. Move to line 2 (`compute_delta\n` -> press End + Enter) and type `p`, wait for initial
+        //    500-item completion response, then type `rin` and verify instant client-side filter + docs resolve!
+        app.tabs[app.active].doc.move_doc_end(false);
+        let _ = ctx.run_ui(raw_input_at(3.0, vec![egui::Event::Text("p".to_string())]), |ui| {
+            app.step(ui)
+        });
+        for step in 0..100 {
+            let _ = ctx.run_ui(raw_input_at(3.1 + step as f64 * 0.01, Vec::new()), |ui| {
+                app.step(ui)
+            });
+            if app.tabs[app.active].view.completion_open {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.tabs[app.active].view.completion_open);
+        assert_eq!(app.tabs[app.active].view.entries.len(), 500);
+
+        // Typing `rin` filters `"prin"` -> `"print"` at index 0 immediately on the same frame!
+        let _ = ctx.run_ui(
+            raw_input_at(4.0, vec![egui::Event::Text("rin".to_string())]),
+            |ui| app.step(ui),
+        );
+        let sel_raw = app.tabs[app.active].view.filtered_indices[0];
+        assert_eq!(app.tabs[app.active].view.entries[sel_raw].insert_text, "print");
+
+        // Wait briefly for `completionItem/resolve` to populate documentation on `print`.
+        for step in 0..100 {
+            let _ = ctx.run_ui(raw_input_at(4.1 + step as f64 * 0.01, Vec::new()), |ui| {
+                app.step(ui)
+            });
+            if app.tabs[app.active].view.entries[sel_raw]
+                .documentation
+                .is_some()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            app.tabs[app.active].view.entries[sel_raw]
+                .documentation
+                .as_deref()
+                .unwrap()
+                .contains("Prints the values to a stream")
+        );
+
+        // Benchmark UI frame rendering while 500-item completion popup + companion docs card are open!
+        let mut comp_frames = Vec::with_capacity(7);
+        for i in 0..7 {
+            let input = raw_input_at(5.0 + i as f64 * 0.05, Vec::new());
+            let started = Instant::now();
+            let _ = ctx.run_ui(input, |ui| app.step(ui));
+            comp_frames.push(started.elapsed().as_micros());
+        }
+        let comp_us = median(&mut comp_frames);
+        let comp_cpu = comp_us as f64 * 8.0 / 10_000.0;
+        assert!(
+            comp_cpu < MAX_UI_CPU_PCT,
+            "UI 500-item completion + docs popup regression: {comp_us} us ({comp_cpu:.2}% CPU >= {MAX_UI_CPU_PCT:.2}%)"
+        );
+
+        // 2. Press Tab -> autocompletes `prin` to `print()` with caret inside `print(|)` and opens signatureHelp!
+        let _ = ctx.run_ui(
+            key_input_at(6.0, egui::Key::Tab, egui::Modifiers::NONE, None),
+            |ui| app.step(ui),
+        );
+        assert_eq!(app.tabs[app.active].doc.text(), "compute_delta\nprint()");
+        assert_eq!(app.tabs[app.active].doc.caret_line_col(), (1, 6));
+
+        for step in 0..100 {
+            let _ = ctx.run_ui(raw_input_at(6.1 + step as f64 * 0.01, Vec::new()), |ui| {
+                app.step(ui)
+            });
+            if app.tabs[app.active].view.signature_help.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            app.tabs[app.active]
+                .view
+                .signature_help
+                .as_ref()
+                .unwrap()
+                .label
+                .starts_with("print(*values")
+        );
+
+        // 3. Request Hover documentation on line 0 (`compute_delta`).
+        app.tabs[app.active].doc.place(2, false);
+        app.apply(Some(Command::ShowHover), 7.0);
+        let _ = ctx.run_ui(raw_input_at(7.05, Vec::new()), |ui| app.step(ui));
+        for step in 0..100 {
+            let _ = ctx.run_ui(raw_input_at(7.1 + step as f64 * 0.01, Vec::new()), |ui| {
+                app.step(ui)
+            });
+            if app.tabs[app.active].view.hover_info.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            app.tabs[app.active]
+                .view
+                .hover_info
+                .as_ref()
+                .unwrap()
+                .0
+                .contents
+                .contains("def compute_delta")
+        );
+
+        // 4. `⌘+Click` on `compute_delta` on line 0 (x = 290, y = 45, with left sidebar open at 220px)
+        //    -> sends `textDocument/definition`, opens `helpers.py`, and jumps caret to `def compute_delta` (line 2, col 4)!
+        let click_pos = egui::pos2(290.0, 45.0);
+        let cmd_mods = mac_mods(true, false, false);
+        let out_cmd_hover = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1080.0, 720.0),
+                )),
+                time: Some(8.0),
+                events: vec![
+                    egui::Event::Key {
+                        key: egui::Key::SuperLeft,
+                        physical_key: Some(egui::Key::SuperLeft),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: cmd_mods,
+                    },
+                    egui::Event::PointerMoved(click_pos),
+                ],
+                focused: true,
+                ..Default::default()
+            },
+            |ui| app.step(ui),
+        );
+        assert_eq!(
+            out_cmd_hover.platform_output.cursor_icon,
+            egui::CursorIcon::PointingHand,
+            "holding ⌘ over an identifier must show PointingHand cursor"
+        );
+
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1080.0, 720.0),
+                )),
+                time: Some(8.1),
+                events: vec![
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: cmd_mods,
+                    },
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: cmd_mods,
+                    },
+                ],
+                focused: true,
+                ..Default::default()
+            },
+            |ui| app.step(ui),
+        );
+
+        for step in 0..100 {
+            let _ = ctx.run_ui(raw_input_at(8.2 + step as f64 * 0.01, Vec::new()), |ui| {
+                app.step(ui)
+            });
+            if app.tabs[app.active].name() == "helpers.py" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.tabs[app.active].name(), "helpers.py");
+        assert_eq!(app.tabs[app.active].doc.caret_line_col(), (2, 4));
 
         app.services.clients.clear();
         let _ = fs::remove_dir_all(&sandbox);

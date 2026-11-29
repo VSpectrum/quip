@@ -13,5 +13,8 @@ path = "src/main.rs"
 
 [dependencies]
 quip-core = { path = "../quip-core" }
+quip-extensions = { path = "../quip-extensions" }
+quip-lsp = { path = "../quip-lsp" }
 quip-project = { path = "../quip-project" }
 quip-syntax = { path = "../quip-syntax" }
+serde_json = "1"

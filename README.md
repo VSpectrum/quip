@@ -36,7 +36,7 @@ Open a saved `.rs` file inside a Cargo project and, if `rust-analyzer` is on you
 | `quip-extensions` | `serde`, `serde_json`, `toml`, `thiserror` | Parsing `quip.toml` feature manifests and JSON-line linter stdout |
 | `quip-project` | *(none)* | Cached workspace directory tree, file indexer, and case-insensitive fuzzy matcher |
 | `quip` | `eframe`, `egui`, `rfd`, `serde`, `toml`, `env_logger`, `log` | Immediate-mode native macOS GUI window, sidebar tree, settings, file dialogs, and logging |
-| `quip-bench` | *(internal `quip-core`, `quip-syntax`, `quip-project` only)* | Zero-dependency release timing & CPU budget enforcement |
+| `quip-bench` | *(internal `quip-core`, `quip-syntax`, `quip-project`, `quip-lsp`, `quip-extensions`, `serde_json`)* | Release timing & `< 1.00% CPU` budget enforcement across buffer, tree, syntax, and LSP |
 
 ### Optional External Language Tools
 - **Rust LSP**: `rust-analyzer` inside `<project>/.lsp`, in the global LSP folder (`~/Library/Application Support/Quip/lsp`), configured in **Settings → Language Servers**, or on `PATH` (provides completions and live diagnostics for `.rs` files).
@@ -184,7 +184,9 @@ Press **`⌘,`** (or run **Settings** / **Keyboard Shortcuts** from the command 
 | ⌘F | Find |
 | ⌘G / ⌘⇧G | Find next / previous |
 | ⌘⇧A | Syntax tree |
-| ⌃Space | Completion |
+| Tab / ⌃Space | Autocomplete (auto-triggers as you type identifiers or `.`; completes callables like `prin` → `print()`) |
+| ⌘+Click or F12 | Go to definition (`textDocument/definition`) |
+| *(hover / palette)* | Function signature & documentation popovers (`hover`, `signatureHelp`, `completionItem/resolve`) |
 | ⌘Z / ⌘⇧Z | Undo / redo |
 
 Editing follows the Mac text keys: ⌘← and ⌘→ move to the line edges, ⌥← and ⌥→ move by word.
@@ -223,12 +225,13 @@ Quip is engineered to keep single-core CPU usage **below 1.00%** (`< 1,250 µs` 
 5. **$O(\log N)$ Viewport Rendering & Virtualized Sidebar**: `editor::show` only lays out lines visible in the scroll viewport and binary-searches (`partition_point`) highlight spans for each visible line; `project::show_tree` caches directory reads in `quip-project::FileTree` (zero filesystem I/O during frame rendering) and uses `ScrollArea::show_rows` so only visible tree rows are painted.
 
 ### Codified Regression Test Coverage
-- **`crates/quip-bench/src/main.rs`** (`cargo test --release -p quip-bench`): Runs 236 metrics across `4 KB`, `64 KB`, `256 KB`, and `1 MB` files (6 content profiles) plus `50` – `4,000`-file workspace trees (`tree_open`, `tree_expand_collapse`, `tree_cached_rows`, `tree_reveal`, `palette_fuzzy_filter`), asserting every metric stays `< 1.00% CPU`.
+- **`crates/quip-bench/src/main.rs`** (`cargo test --release -p quip-bench`): Runs 252 metrics across `4 KB`, `64 KB`, `256 KB`, and `1 MB` files (6 content profiles), `50` – `4,000`-file workspace trees (`tree_open`, `tree_expand_collapse`, `tree_cached_rows`, `tree_reveal`, `palette_fuzzy_filter`), and `50` – `500`-item LSP operations (`lsp_frame_roundtrip`, `lsp_parse_completions`, `lsp_filter_completions`, `lsp_hover_sig_def`, `lsp_publish_diagnostics`, `lsp_resolve_path`), asserting every metric stays `< 1.00% CPU`.
 - **`crates/quip/src/app.rs`** (`cargo test --release -p quip`): Runs headless `egui::Context::run_ui` tests verifying:
   - `idle_ui_does_not_schedule_continuous_repaints` & `idle_ui_with_file_tree_and_settings_schedules_no_repaints_or_disk_reads` (`repaint_delay > 60s` and zero disk reads when idle).
   - `ui_frames_and_typing_stay_under_one_percent_cpu` (full UI frame pass during idle, live typing, and backspacing across `4 KB` – `1 MB` in `plain`, `rust`, and `python`).
   - `ui_find_and_command_palette_stay_under_one_percent_cpu` (active Find bar search on `256 KB` and `Go to File` fuzzy filtering across `4,000` project files).
   - `ui_sidebar_settings_and_tab_switching_stay_under_one_percent_cpu` (live typing with an expanded workspace file tree open, `⌥D` tab switching across `256 KB` buffers, Command Palette workspace file search, and the Settings → Keyboard Shortcuts panel).
+  - `lsp_tab_autocomplete_docs_hover_cmd_click_and_ui_perf_work_end_to_end` (`prin` + `Tab` → `print()`, live 500-item completion + documentation popup `< 1.00% CPU`, `signatureHelp`, `hover`, and `⌘+Click` Go to Definition).
 
 ### Current Release Benchmark Metrics (`quip-bench`)
 
@@ -261,3 +264,11 @@ Quip is engineered to keep single-core CPU usage **below 1.00%** (`< 1,250 µs` 
 | **`tree_cached_rows`** (steady frame) | `0 µs` (**0.00%**) | `0 µs` (**0.00%**) | `0 µs` (**0.00%**) | `0 µs` (**0.00%**) |
 | **`tree_reveal`** (active file) | `4–6 µs` (**0.00%**) | `5–8 µs` (**0.00%**) | `8–13 µs` (**0.01%**) | `11–18 µs` (**0.01%**) |
 | **`palette_fuzzy_filter`** | `2–4 µs` (**0.00%**) | `15–22 µs` (**0.01%**) | `75–95 µs` (**0.07%**) | `160–195 µs` (**0.14%**) |
+
+| LSP Operation | 50 Items (`µs` / CPU%) | 200 Items (`µs` / CPU%) | 500 Items (`µs` / CPU%) |
+| :--- | :--- | :--- | :--- |
+| **`lsp_frame_roundtrip`** | `0–1 µs` (**0.00%**) | `2 µs` (**0.00%**) | `5–6 µs` (**0.00%**) |
+| **`lsp_parse_completions`** | `70 µs` (**0.06%**) | `279 µs` (**0.22%**) | `706 µs` (**0.56%**) |
+| **`lsp_filter_completions`** | `6 µs` (**0.00%**) | `28 µs` (**0.02%**) | `74 µs` (**0.06%**) |
+| **`lsp_hover_sig_def`** | `2 µs` (**0.00%**) | `2 µs` (**0.00%**) | `2 µs` (**0.00%**) |
+| **`lsp_publish_diagnostics`** | `40 µs` (**0.03%**) | `167 µs` (**0.13%**) | `430 µs` (**0.34%**) |

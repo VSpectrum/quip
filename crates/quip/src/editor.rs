@@ -14,11 +14,11 @@ use std::sync::Arc;
 
 use egui::text::{CCursor, LayoutJob, TextFormat};
 use egui::{
-    Align2, Color32, FontId, Galley, Id, Key, Pos2, Rect, ScrollArea, Sense, Shape, Stroke, Ui,
-    Vec2,
+    Align2, Color32, FontId, Galley, Id, Key, Pos2, Rect, RichText, ScrollArea, Sense, Shape,
+    Stroke, Ui, Vec2,
 };
 use quip_core::{Diagnostic, Document, Severity};
-use quip_lsp::CompletionEntry;
+use quip_lsp::{CompletionEntry, HoverInfo, SignatureHelpInfo};
 use quip_syntax::{HighlightKind, HighlightSpan};
 
 use crate::theme::{EditorColors, FONT_SIZE};
@@ -28,6 +28,8 @@ pub struct EditorOptions {
     pub word_wrap: bool,
     pub line_separators: bool,
     pub separator_color: Color32,
+    pub auto_close_braces: bool,
+    pub has_lsp: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -45,10 +47,23 @@ pub struct ViewState {
     pub completion_open: bool,
     pub completion_index: usize,
     pub entries: Vec<CompletionEntry>,
+    pub filtered_indices: Vec<usize>,
+    pub completion_anchor: Option<usize>,
     pub want_completion: bool,
     pub completion_immediate: bool,
+    pub accept_on_arrival: bool,
     pub pending_epoch: u64,
     pub explicit: bool,
+    pub resolved_raw_index: Option<usize>,
+    pub want_resolve_index: Option<usize>,
+    pub signature_help: Option<SignatureHelpInfo>,
+    pub signature_line: Option<usize>,
+    pub want_signature_help: bool,
+    pub hover_info: Option<(HoverInfo, Rect)>,
+    pub hover_candidate: Option<(u32, u32, Rect, f64)>,
+    pub want_hover_at: Option<(u32, u32, Rect)>,
+    pub hover_anchor_rect: Option<Rect>,
+    pub want_definition_at: Option<(u32, u32)>,
     pub max_columns: usize,
     pub columns_revision: u64,
     pub wrap_prefix: Vec<u32>,
@@ -68,10 +83,23 @@ impl Default for ViewState {
             completion_open: false,
             completion_index: 0,
             entries: Vec::new(),
+            filtered_indices: Vec::new(),
+            completion_anchor: None,
             want_completion: false,
             completion_immediate: false,
+            accept_on_arrival: false,
             pending_epoch: 0,
             explicit: false,
+            resolved_raw_index: None,
+            want_resolve_index: None,
+            signature_help: None,
+            signature_line: None,
+            want_signature_help: false,
+            hover_info: None,
+            hover_candidate: None,
+            want_hover_at: None,
+            hover_anchor_rect: None,
+            want_definition_at: None,
             max_columns: 0,
             columns_revision: u64::MAX,
             wrap_prefix: Vec::new(),
@@ -85,6 +113,37 @@ impl Default for ViewState {
 }
 
 impl ViewState {
+    pub fn refilter_completions(&mut self, doc: &Document) {
+        if self.entries.is_empty() {
+            self.filtered_indices.clear();
+            self.completion_open = false;
+            return;
+        }
+        let caret = doc.caret();
+        let (start, prefix) = word_prefix_at(doc, caret);
+        if let Some(anchor) = self.completion_anchor {
+            if start != anchor || caret < anchor {
+                self.close_completions();
+                return;
+            }
+        }
+        quip_lsp::filter_completion_indices(&self.entries, &prefix, &mut self.filtered_indices);
+        self.completion_index = 0;
+        self.completion_open = !self.filtered_indices.is_empty();
+    }
+
+    pub fn close_completions(&mut self) {
+        self.completion_open = false;
+        self.entries.clear();
+        self.filtered_indices.clear();
+        self.completion_anchor = None;
+        self.pending_epoch = 0;
+        self.want_completion = false;
+        self.accept_on_arrival = false;
+        self.resolved_raw_index = None;
+        self.want_resolve_index = None;
+    }
+
     fn ensure_wrap_rows(&mut self, doc: &Document, wrap_cols: usize, caret_line: usize) {
         let line_count = doc.line_count().max(1);
         if self.wrap_cols != wrap_cols || self.wrap_prefix.len() != line_count + 1 {
@@ -117,15 +176,8 @@ pub struct EditorOutput {
     pub clicked: bool,
 }
 
-pub fn apply_completion(doc: &mut Document, entry: &CompletionEntry) {
-    if let Some(edit) = &entry.edit {
-        let start = doc.offset_from_lsp(edit.start_line, edit.start_utf16);
-        let end = doc.offset_from_lsp(edit.end_line, edit.end_utf16);
-        let (start, end) = if start <= end { (start, end) } else { (end, start) };
-        doc.edit(start, end, &edit.new_text);
-        return;
-    }
-    let caret = doc.caret();
+/// Returns `(start_char_offset, prefix_string)` of the identifier immediately preceding `caret`.
+pub fn word_prefix_at(doc: &Document, caret: usize) -> (usize, String) {
     let mut start = caret;
     while start > 0 {
         match doc.char_at(start - 1) {
@@ -133,7 +185,58 @@ pub fn apply_completion(doc: &mut Document, entry: &CompletionEntry) {
             _ => break,
         }
     }
-    doc.edit(start, caret, &entry.insert_text);
+    if start == caret {
+        return (caret, String::new());
+    }
+    let line = doc.line_of(caret);
+    let line_start = doc.line_start(line);
+    let start = start.max(line_start);
+    let mut out = String::with_capacity(caret - start);
+    for idx in start..caret {
+        if let Some(ch) = doc.char_at(idx) {
+            out.push(ch);
+        }
+    }
+    (start, out)
+}
+
+/// Applies `entry` into `doc`. For callable completions (`Function` / `Method`), automatically
+/// appends `()` when parentheses aren't already present and places the caret inside `(|)` when
+/// the function takes parameters (returning `true` so signature help can open immediately).
+pub fn apply_completion(doc: &mut Document, entry: &CompletionEntry, auto_close_braces: bool) -> bool {
+    let (start, end, base_text) = if let Some(edit) = &entry.edit {
+        let s = doc.offset_from_lsp(edit.start_line, edit.start_utf16);
+        let e = doc.offset_from_lsp(edit.end_line, edit.end_utf16);
+        let (s, e) = if s <= e { (s, e) } else { (e, s) };
+        (s, e, edit.new_text.as_str())
+    } else {
+        let caret = doc.caret();
+        let (s, _) = word_prefix_at(doc, caret);
+        (s, caret, entry.insert_text.as_str())
+    };
+
+    let next_char = doc.char_at(end);
+    let add_parens =
+        entry.kind.is_callable() && !base_text.contains('(') && next_char != Some('(');
+
+    if add_parens {
+        let with_parens = format!("{base_text}()");
+        doc.edit(start, end, &with_parens);
+        let zero_arg = entry.label.ends_with("()")
+            || entry
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.trim_end().ends_with("()"));
+        if auto_close_braces && !zero_arg {
+            let inside = doc.caret().saturating_sub(1);
+            doc.place(inside, false);
+            return true;
+        }
+        return false;
+    }
+
+    doc.edit(start, end, base_text);
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -239,11 +342,34 @@ pub fn show(
                         doc.select_line_at(doc.line_start(line));
                         view.completion_open = false;
                     } else if primary_pressed {
-                        let shift = ui.input(|i| i.modifiers.shift);
+                        let (cmd_click, shift_click) = ui.input(|i| {
+                            let btn_cmd = i.events.iter().any(|e| {
+                                matches!(
+                                    e,
+                                    egui::Event::PointerButton {
+                                        button: egui::PointerButton::Primary,
+                                        pressed: true,
+                                        modifiers,
+                                        ..
+                                    } if modifiers.command
+                                )
+                            });
+                            (i.modifiers.command || btn_cmd, i.modifiers.shift)
+                        });
                         let offset = offset_at(ui, doc, view, highlights, pointer, rect.top(), text_origin_x, gutter, viewport.left(), line_h, wrap_width, options.word_wrap, &font, colors);
-                        doc.place(offset, shift);
-                        if !shift {
-                            view.completion_open = false;
+                        if cmd_click && options.has_lsp {
+                            doc.place(offset, false);
+                            view.close_completions();
+                            view.hover_info = None;
+                            view.hover_candidate = None;
+                            view.want_definition_at = Some(doc.lsp_position(offset));
+                        } else {
+                            doc.place(offset, shift_click);
+                            view.hover_info = None;
+                            view.hover_candidate = None;
+                            if !shift_click {
+                                view.close_completions();
+                            }
                         }
                     } else if primary_dragged && !multi {
                         let offset = offset_at(ui, doc, view, highlights, pointer, rect.top(), text_origin_x, gutter, viewport.left(), line_h, wrap_width, options.word_wrap, &font, colors);
@@ -466,6 +592,90 @@ pub fn show(
                 text_painter.add(mesh_shape);
             }
 
+            if options.has_lsp && response.hovered() && over_text && !primary_dragged {
+                let cmd_held = ui.input(|i| {
+                    i.modifiers.command
+                        || i.events.iter().any(|e| {
+                            matches!(
+                                e,
+                                egui::Event::Key {
+                                    key: egui::Key::SuperLeft | egui::Key::SuperRight,
+                                    pressed: true,
+                                    ..
+                                }
+                            )
+                        })
+                });
+                let pointer_moved = ui.input(|i| {
+                    i.events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::PointerMoved(_)))
+                });
+                let timer_due = view
+                    .hover_candidate
+                    .is_some_and(|(_, _, _, started)| now >= started + 0.24);
+
+                if cmd_held || pointer_moved || timer_due {
+                    let token = ui.input(|i| i.pointer.hover_pos()).and_then(|hover_pos| {
+                        hovered_token(
+                            ui,
+                            doc,
+                            view,
+                            highlights,
+                            hover_pos,
+                            rect.top(),
+                            text_origin_x,
+                            line_h,
+                            wrap_width,
+                            options.word_wrap,
+                            &font,
+                            colors,
+                        )
+                    });
+                    if cmd_held {
+                        if let Some((_, _, token_rect)) = token {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            text_painter.hline(
+                                token_rect.left()..=token_rect.right(),
+                                token_rect.bottom() - 2.0,
+                                Stroke::new(1.0, colors.function),
+                            );
+                        }
+                    }
+                    if pointer_moved {
+                        match token {
+                            Some((l, c, token_rect)) => {
+                                let same_hover = view.hover_info.as_ref().is_some_and(|(_, r)| {
+                                    (r.center() - token_rect.center()).length_sq() < 4.0
+                                });
+                                if !same_hover {
+                                    view.hover_info = None;
+                                    if !view.completion_open {
+                                        view.hover_candidate = Some((l, c, token_rect, now));
+                                        ui.ctx().request_repaint_after(
+                                            std::time::Duration::from_millis(250),
+                                        );
+                                    }
+                                }
+                            }
+                            None => {
+                                view.hover_candidate = None;
+                                view.hover_info = None;
+                            }
+                        }
+                    } else if timer_due {
+                        if let Some((l, c, cand_rect, _)) = view.hover_candidate.take() {
+                            let still_on = token.is_some_and(|(_, _, cur_rect)| {
+                                (cur_rect.center() - cand_rect.center()).length_sq() < 4.0
+                            });
+                            if still_on && !view.completion_open {
+                                view.want_hover_at = Some((l, c, cand_rect));
+                            }
+                        }
+                    }
+                }
+            }
+
             if view.ensure_caret && !caret_ensured && caret_line < line_count {
                 let base_y = if options.word_wrap && caret_line < view.wrap_prefix.len() {
                     rect.top() + view.wrap_prefix[caret_line] as f32 * line_h
@@ -529,8 +739,15 @@ pub fn show(
         });
     let _ = scroll;
 
-    if view.completion_open && !view.entries.is_empty() {
-        show_completions(ui, doc, view, caret_screen, line_h, colors);
+    if view.completion_open && !view.filtered_indices.is_empty() {
+        show_completions(ui, doc, view, caret_screen, line_h, options.auto_close_braces, colors);
+    }
+    if let Some(sig) = view.signature_help.clone() {
+        show_signature_help(ui, &sig, caret_screen, line_h, colors);
+    } else if !view.completion_open {
+        if let Some((hover, anchor_rect)) = view.hover_info.clone() {
+            show_hover_popup(ui, &hover, anchor_rect, colors);
+        }
     }
 
     EditorOutput { clicked }
@@ -548,11 +765,48 @@ struct DiagMark {
     severity: Severity,
 }
 
-fn show_completions(ui: &mut Ui, doc: &mut Document, view: &mut ViewState, caret: Pos2, line_h: f32, colors: &EditorColors) {
-    let count = view.entries.len().min(8);
-    let width = 420.0;
+fn show_completions(
+    ui: &mut Ui,
+    doc: &mut Document,
+    view: &mut ViewState,
+    caret: Pos2,
+    line_h: f32,
+    auto_close_braces: bool,
+    colors: &EditorColors,
+) {
+    let total = view.filtered_indices.len();
+    if total == 0 {
+        return;
+    }
+    let visible_rows = total.min(8);
+    let width = 400.0;
     let row_h = 22.0;
-    let pos = Pos2::new(caret.x, caret.y + line_h);
+    let screen = ui.ctx().content_rect();
+    let popup_h = visible_rows as f32 * row_h + 12.0;
+    let popup_y = if caret.y + line_h + popup_h > screen.bottom() - 28.0 && caret.y > popup_h + 36.0
+    {
+        caret.y - popup_h
+    } else {
+        caret.y + line_h
+    };
+    let popup_x = caret.x.clamp(screen.left() + 8.0, (screen.right() - width - 8.0).max(8.0));
+    let pos = Pos2::new(popup_x, popup_y);
+
+    let sel = view.completion_index.min(total - 1);
+    view.completion_index = sel;
+    let selected_raw = view.filtered_indices[sel];
+
+    // Lazily request `completionItem/resolve` when the highlighted entry lacks documentation.
+    if let Some(entry) = view.entries.get(selected_raw) {
+        if entry.documentation.is_none()
+            && entry.raw_resolve.is_some()
+            && view.resolved_raw_index != Some(selected_raw)
+        {
+            view.resolved_raw_index = Some(selected_raw);
+            view.want_resolve_index = Some(selected_raw);
+        }
+    }
+
     egui::Area::new(Id::unique("quip-completion"))
         .fixed_pos(pos)
         .order(egui::Order::Foreground)
@@ -564,28 +818,47 @@ fn show_completions(ui: &mut Ui, doc: &mut Document, view: &mut ViewState, caret
                 .inner_margin(egui::Margin::same(4))
                 .show(ui, |ui| {
                     ui.set_width(width);
-                    let visible = view.entries.iter().take(40).cloned().collect::<Vec<_>>();
                     let mut accepted = None;
                     ScrollArea::vertical()
-                        .max_height(count as f32 * row_h + 4.0)
-                        .show(ui, |ui| {
-                            for (index, entry) in visible.iter().enumerate() {
+                        .id_salt("quip-completion-scroll")
+                        .max_height(visible_rows as f32 * row_h + 4.0)
+                        .show_rows(ui, row_h, total, |ui, row_range| {
+                            for index in row_range {
+                                let Some(&raw_idx) = view.filtered_indices.get(index) else {
+                                    continue;
+                                };
+                                let Some(entry) = view.entries.get(raw_idx) else {
+                                    continue;
+                                };
                                 let selected = index == view.completion_index;
-                                let (rect, response) = ui.allocate_exact_size(Vec2::new(width - 8.0, row_h), Sense::click());
+                                let (rect, response) = ui.allocate_exact_size(
+                                    Vec2::new(width - 8.0, row_h),
+                                    Sense::click(),
+                                );
                                 if selected || response.hovered() {
                                     ui.painter().rect_filled(
                                         rect,
                                         3.0,
                                         if selected { colors.selection } else { colors.hover },
                                     );
-                                    if response.hovered() {
-                                        view.completion_index = index;
-                                    }
                                 }
-                                let label = truncate(&entry.label, 42);
+                                let badge = entry.kind.badge();
+                                let label_x = if badge.is_empty() {
+                                    rect.left() + 8.0
+                                } else {
+                                    ui.painter().text(
+                                        Pos2::new(rect.left() + 8.0, rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        badge,
+                                        FontId::monospace(10.0),
+                                        colors.keyword,
+                                    );
+                                    rect.left() + 44.0
+                                };
+                                let label = truncate(&entry.label, 36);
                                 let detail = entry.detail.as_deref().unwrap_or("");
                                 ui.painter().text(
-                                    rect.left_center() + Vec2::new(8.0, 0.0),
+                                    Pos2::new(label_x, rect.center().y),
                                     Align2::LEFT_CENTER,
                                     label,
                                     FontId::monospace(13.0),
@@ -595,34 +868,321 @@ fn show_completions(ui: &mut Ui, doc: &mut Document, view: &mut ViewState, caret
                                     ui.painter().text(
                                         rect.right_center() + Vec2::new(-8.0, 0.0),
                                         Align2::RIGHT_CENTER,
-                                        truncate(detail, 28),
+                                        truncate(detail, 22),
                                         FontId::proportional(11.0),
                                         colors.muted,
                                     );
                                 }
                                 if response.clicked() {
-                                    accepted = Some(index);
-                                }
-                                if selected {
-                                    ui.scroll_to_rect(rect, None);
+                                    accepted = Some(raw_idx);
                                 }
                             }
                         });
                     if ui.input(|input| input.key_pressed(Key::Escape)) {
-                        view.completion_open = false;
-                        view.pending_epoch = 0;
+                        view.close_completions();
                     }
-                    if let Some(index) = accepted {
-                        if let Some(entry) = view.entries.get(index).cloned() {
-                            apply_completion(doc, &entry);
-                            view.completion_open = false;
-                            view.entries.clear();
-                            view.pending_epoch = 0;
+                    if let Some(raw_idx) = accepted {
+                        if let Some(entry) = view.entries.get(raw_idx).cloned() {
+                            let inside_call = apply_completion(doc, &entry, auto_close_braces);
+                            view.close_completions();
+                            if inside_call {
+                                view.want_signature_help = true;
+                                view.signature_line = Some(doc.line_of(doc.caret()));
+                            }
                             view.ensure_caret = true;
                         }
                     }
                 });
         });
+
+    // Companion documentation card for the currently highlighted completion entry.
+    if let Some(entry) = view.entries.get(selected_raw) {
+        let has_docs = entry
+            .documentation
+            .as_deref()
+            .is_some_and(|d| !d.is_empty());
+        let has_sig = entry.label.contains('(') || entry.detail.is_some();
+        if has_docs || has_sig {
+            let doc_w = 340.0;
+            let right_x = pos.x + width + 10.0;
+            let doc_pos = if right_x + doc_w <= screen.right() - 6.0 {
+                Pos2::new(right_x, pos.y)
+            } else if pos.x - doc_w - 6.0 >= screen.left() + 6.0 {
+                Pos2::new(pos.x - doc_w - 6.0, pos.y)
+            } else {
+                Pos2::new(pos.x, pos.y + popup_h + 4.0)
+            };
+            egui::Area::new(Id::unique("quip-completion-docs"))
+                .fixed_pos(doc_pos)
+                .order(egui::Order::Foreground)
+                .interactable(false)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::NONE
+                        .fill(colors.editor_bg)
+                        .stroke(Stroke::new(1.0, colors.border))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_max_width(doc_w);
+                            ui.label(
+                                RichText::new(&entry.label)
+                                    .font(FontId::monospace(11.5))
+                                    .color(colors.function),
+                            );
+                            if let Some(detail) = entry.detail.as_deref() {
+                                if detail != entry.label {
+                                    ui.label(
+                                        RichText::new(detail)
+                                            .size(11.0)
+                                            .color(colors.muted),
+                                    );
+                                }
+                            }
+                            if let Some(docs) = entry.documentation.as_deref() {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(truncate_lines(docs, 10, 480))
+                                        .size(11.5)
+                                        .color(colors.text),
+                                );
+                            }
+                        });
+                });
+        }
+    }
+}
+
+fn show_signature_help(
+    ui: &mut Ui,
+    sig: &SignatureHelpInfo,
+    caret: Pos2,
+    line_h: f32,
+    colors: &EditorColors,
+) {
+    let screen = ui.ctx().content_rect();
+    let max_w = 460.0;
+    let x = caret.x.clamp(screen.left() + 8.0, (screen.right() - max_w - 8.0).max(8.0));
+    let place_above = caret.y > 96.0;
+    let y = if place_above {
+        (caret.y - 6.0).max(screen.top() + 38.0)
+    } else {
+        caret.y + line_h + 4.0
+    };
+    let anchor = if place_above {
+        Align2::LEFT_BOTTOM
+    } else {
+        Align2::LEFT_TOP
+    };
+    egui::Area::new(Id::unique("quip-signature-help"))
+        .pivot(anchor)
+        .fixed_pos(Pos2::new(x, y))
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::NONE
+                .fill(colors.editor_bg)
+                .stroke(Stroke::new(1.0, colors.border))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_max_width(max_w);
+                    ui.label(
+                        RichText::new(&sig.label)
+                            .font(FontId::monospace(11.5))
+                            .color(colors.function),
+                    );
+                    if let Some(active) = sig.active_parameter.and_then(|i| sig.parameters.get(i)) {
+                        ui.label(
+                            RichText::new(format!("Parameter: {active}"))
+                                .font(FontId::monospace(11.0))
+                                .color(colors.keyword),
+                        );
+                    }
+                    if let Some(docs) = sig.documentation.as_deref() {
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(truncate_lines(docs, 5, 280))
+                                .size(11.0)
+                                .color(colors.muted),
+                        );
+                    }
+                });
+        });
+}
+
+fn show_hover_popup(ui: &mut Ui, hover: &HoverInfo, anchor_rect: Rect, colors: &EditorColors) {
+    let screen = ui.ctx().content_rect();
+    let max_w = 480.0;
+    let x = anchor_rect
+        .left()
+        .clamp(screen.left() + 8.0, (screen.right() - max_w - 8.0).max(8.0));
+    let place_above = anchor_rect.top() > 130.0;
+    let (pivot, y) = if place_above {
+        (Align2::LEFT_BOTTOM, anchor_rect.top() - 4.0)
+    } else {
+        (Align2::LEFT_TOP, anchor_rect.bottom() + 4.0)
+    };
+    egui::Area::new(Id::unique("quip-hover-popup"))
+        .pivot(pivot)
+        .fixed_pos(Pos2::new(x, y))
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::NONE
+                .fill(colors.editor_bg)
+                .stroke(Stroke::new(1.0, colors.border))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_max_width(max_w);
+                    let mut lines = hover.contents.lines();
+                    if let Some(first) = lines.next() {
+                        ui.label(
+                            RichText::new(first)
+                                .font(FontId::monospace(11.5))
+                                .color(colors.function),
+                        );
+                    }
+                    let rest: String = lines.collect::<Vec<_>>().join("\n");
+                    let rest = rest.trim();
+                    if !rest.is_empty() {
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(truncate_lines(rest, 12, 600))
+                                .size(11.5)
+                                .color(colors.text),
+                        );
+                    }
+                });
+        });
+}
+
+fn truncate_lines(text: &str, max_lines: usize, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, line) in text.lines().enumerate() {
+        if idx >= max_lines || out.chars().count() >= max_chars {
+            out.push('…');
+            break;
+        }
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    if out.chars().count() > max_chars {
+        truncate(&out, max_chars)
+    } else {
+        out
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hovered_token(
+    ui: &Ui,
+    doc: &Document,
+    view: &ViewState,
+    highlights: &[HighlightSpan],
+    pointer: Pos2,
+    content_top: f32,
+    text_origin_x: f32,
+    line_h: f32,
+    wrap_width: f32,
+    word_wrap: bool,
+    font: &FontId,
+    colors: &EditorColors,
+) -> Option<(u32, u32, Rect)> {
+    let line_count = doc.line_count().max(1);
+    let rel_y = pointer.y - content_top;
+    if rel_y < 0.0 || (!word_wrap && rel_y >= line_count as f32 * line_h) {
+        return None;
+    }
+    let (line, local_y) = line_at_pointer(pointer.y, content_top, line_h, line_count, word_wrap, view);
+    let content = doc.line(line);
+    if content.is_empty() {
+        return None;
+    }
+    let (display, map) = display_map(&content);
+    let line_len = if content.is_ascii() {
+        content.len()
+    } else {
+        content.chars().count()
+    };
+    let galley = layout_line(
+        ui,
+        &content,
+        &display,
+        &map,
+        line_len,
+        doc,
+        line,
+        highlights,
+        font,
+        wrap_width,
+        line_h,
+        colors,
+    );
+    let local_x = pointer.x - text_origin_x;
+    if local_x < -2.0 || (!word_wrap && local_x > galley.size().x + 2.0) {
+        return None;
+    }
+    let sample_y = if word_wrap {
+        local_y.clamp(1.0, (galley.size().y - 1.0).max(1.0))
+    } else {
+        galley.size().y * 0.5
+    };
+    let cursor = galley.cursor_from_pos(Vec2::new(local_x.max(0.0), sample_y));
+    let col_char = display_to_source(&map, cursor.index.0, line_len);
+    let (word_start, word_end) = word_span_on_line(&content, col_char)?;
+    let disp_start = source_to_display(&map, word_start);
+    let disp_end = source_to_display(&map, word_end);
+    let x0 = text_origin_x + x_of(&galley, disp_start);
+    let x1 = text_origin_x + x_of(&galley, disp_end);
+    let base_y = if word_wrap && line < view.wrap_prefix.len() {
+        content_top + view.wrap_prefix[line] as f32 * line_h
+    } else {
+        content_top + line as f32 * line_h
+    };
+    let sub_row = if word_wrap && galley.rows.len() > 1 {
+        ((local_y / line_h).floor().max(0.0) as usize).min(galley.rows.len() - 1)
+    } else {
+        0
+    };
+    let token_rect = Rect::from_min_max(
+        Pos2::new(x0, base_y + sub_row as f32 * line_h),
+        Pos2::new(x1.max(x0 + 4.0), base_y + (sub_row + 1) as f32 * line_h),
+    );
+    if pointer.x < token_rect.left() - 2.0 || pointer.x > token_rect.right() + 2.0 {
+        return None;
+    }
+    let utf16_col = quip_core::char_to_utf16(&content, word_start);
+    Some((line as u32, utf16_col, token_rect))
+}
+
+fn word_span_on_line(content: &str, col_char: usize) -> Option<(usize, usize)> {
+    let chars: Vec<char> = content.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let is_ident = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let idx = if col_char < chars.len() && is_ident(chars[col_char]) {
+        col_char
+    } else if col_char > 0 && col_char <= chars.len() && is_ident(chars[col_char - 1]) {
+        col_char - 1
+    } else {
+        return None;
+    };
+    let mut start = idx;
+    while start > 0 && is_ident(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < chars.len() && is_ident(chars[end]) {
+        end += 1;
+    }
+    if chars[start].is_ascii_digit() {
+        return None;
+    }
+    Some((start, end))
 }
 
 fn line_at_pointer(

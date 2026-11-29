@@ -166,6 +166,8 @@ const fn chord(mods: u8, key: Key) -> Chord {
 pub const ACTIONS: &[Action] = &[
     Action { command: Command::GoToFile, id: "go_to_file", label: "Go to File", listed: true, defaults: &[chord(CMD, Key::P)] },
     Action { command: Command::GoToLine, id: "go_to_line", label: "Go to Line…", listed: true, defaults: &[chord(CTRL, Key::G)] },
+    Action { command: Command::GoToDefinition, id: "go_to_definition", label: "Go to Definition", listed: true, defaults: &[chord(0, Key::F12)] },
+    Action { command: Command::ShowHover, id: "show_documentation", label: "Show Documentation", listed: true, defaults: &[] },
     Action { command: Command::CommandPalette, id: "command_palette", label: "Command Palette", listed: true, defaults: &[chord(CMD | SHIFT, Key::P)] },
     Action { command: Command::NewTab, id: "new_tab", label: "New Tab", listed: true, defaults: &[chord(CMD, Key::T), chord(CMD, Key::N)] },
     Action { command: Command::OpenFile, id: "open_file", label: "Open File…", listed: true, defaults: &[chord(CMD, Key::O)] },
