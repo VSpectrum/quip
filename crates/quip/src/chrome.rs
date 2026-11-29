@@ -1,5 +1,6 @@
 //! Window chrome and overlay panels surrounding the central editor canvas:
-//! - **Tab bar** ([`tabs`]): Active tab selection, dirty indicators (`●`), and close buttons.
+//! - **Tab bar** ([`tabs`]): Active tab selection, dirty indicators (`●`), close buttons,
+//!   and selectable full-path hover popups for file-backed tabs.
 //! - **Status bar** ([`status`]): Active language, clickable Python interpreter selector,
 //!   LSP connection status, caret `Ln, Col`, line ending (`LF`/`CRLF`/`CR`), and diagnostics.
 //! - **Command / File / Feature / Interpreter Palette** ([`palette`]): Fuzzy-filtered
@@ -22,7 +23,7 @@ use egui::{
 use crate::input::Command;
 use crate::keymap::{Keymap, ACTIONS};
 use crate::theme::EditorColors;
-use crate::{FIND_ID, PALETTE_ID};
+use crate::{FIND_ID, PALETTE_ID, TAB_PATH_ID};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaletteMode {
@@ -265,14 +266,74 @@ impl FindState {
     }
 }
 
+const TAB_POPUP_STATE_ID: &str = "quip-tab-path-popup-state";
+const TAB_POPUP_AREA_ID: &str = "quip-tab-path-popup";
+const TAB_HOVER_DELAY: f64 = 0.25;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct TabHoverState {
+    candidate: Option<(usize, f64)>,
+    open_tab: Option<usize>,
+    open_path: String,
+    popup_rect: Option<Rect>,
+    suppress_until_move: bool,
+}
+
+fn reset_tab_popup_text_state(ctx: &egui::Context) {
+    let text_id = Id::unique(TAB_PATH_ID);
+    egui::text_edit::TextEditState::default().store(ctx, text_id);
+    ctx.memory_mut(|mem| mem.surrender_focus(text_id));
+}
+
+fn clear_open_tab_popup(state: &mut TabHoverState, ctx: &egui::Context, suppress: bool) {
+    let was_open = state.open_tab.is_some();
+    state.open_tab = None;
+    state.open_path.clear();
+    state.popup_rect = None;
+    state.candidate = None;
+    if suppress {
+        state.suppress_until_move = true;
+    }
+    if was_open {
+        reset_tab_popup_text_state(ctx);
+    }
+}
+
+/// Dismisses any open file-path hover popup on the tab bar.
+/// Returns `true` if a popup was open and closed.
+pub fn dismiss_tab_popup(ctx: &egui::Context) -> bool {
+    let state_id = Id::unique(TAB_POPUP_STATE_ID);
+    let Some(mut state) = ctx.data(|d| d.get_temp::<TabHoverState>(state_id)) else {
+        return false;
+    };
+    let was_open = state.open_tab.is_some();
+    if was_open || state.candidate.is_some() {
+        clear_open_tab_popup(&mut state, ctx, was_open);
+        ctx.data_mut(|d| d.insert_temp(state_id, state));
+    }
+    was_open
+}
+
+#[cfg(test)]
+pub(crate) fn active_tab_popup_path(ctx: &egui::Context) -> Option<String> {
+    let state_id = Id::unique(TAB_POPUP_STATE_ID);
+    ctx.data(|d| d.get_temp::<TabHoverState>(state_id))
+        .and_then(|state| state.open_tab.map(|_| state.open_path))
+}
+
 pub struct TabView<'a> {
     pub title: &'a str,
+    pub path: Option<&'a str>,
     pub active: bool,
     pub dirty: bool,
 }
 
 pub fn tabs(ui: &mut Ui, views: &[TabView<'_>], new_tab_hint: &str, colors: &EditorColors) -> TabAction {
     let mut action = TabAction::None;
+    let mut tab_rects = Vec::with_capacity(views.len());
+    let mut hovered_tab = None;
+    let mut plus_hovered = false;
+
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.add_space(8.0);
@@ -284,6 +345,7 @@ pub fn tabs(ui: &mut Ui, views: &[TabView<'_>], new_tab_hint: &str, colors: &Edi
             };
             let width = (name.chars().count() as f32 * 7.3 + 28.0).clamp(72.0, 220.0);
             let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+            tab_rects.push(rect);
             if tab.active {
                 ui.painter().rect_filled(rect, 0.0, colors.editor_bg);
             } else if response.hovered() {
@@ -310,6 +372,9 @@ pub fn tabs(ui: &mut Ui, views: &[TabView<'_>], new_tab_hint: &str, colors: &Edi
                     colors.muted,
                 );
             }
+            if response.hovered() && !close_response.hovered() {
+                hovered_tab = Some(index);
+            }
             if close_response.clicked() {
                 action = TabAction::Close(index);
             } else if response.clicked() {
@@ -317,7 +382,8 @@ pub fn tabs(ui: &mut Ui, views: &[TabView<'_>], new_tab_hint: &str, colors: &Edi
             }
         }
         let (plus_rect, plus_resp) = ui.allocate_exact_size(Vec2::new(28.0, 30.0), Sense::click());
-        if plus_resp.hovered() {
+        plus_hovered = plus_resp.hovered();
+        if plus_hovered {
             ui.painter().rect_filled(plus_rect, 0.0, colors.hover);
         }
         ui.painter().text(
@@ -327,7 +393,7 @@ pub fn tabs(ui: &mut Ui, views: &[TabView<'_>], new_tab_hint: &str, colors: &Edi
             egui::FontId::proportional(15.0),
             colors.muted,
         );
-        let clicked = if plus_resp.hovered() {
+        let clicked = if plus_hovered {
             let tip = if new_tab_hint.is_empty() {
                 "New Tab".to_string()
             } else {
@@ -341,7 +407,213 @@ pub fn tabs(ui: &mut Ui, views: &[TabView<'_>], new_tab_hint: &str, colors: &Edi
             action = TabAction::New;
         }
     });
+
+    update_and_show_tab_popup(ui, views, &tab_rects, hovered_tab, plus_hovered, !matches!(action, TabAction::None), colors);
+
     action
+}
+
+fn update_and_show_tab_popup(
+    ui: &Ui,
+    views: &[TabView<'_>],
+    tab_rects: &[Rect],
+    hovered_tab: Option<usize>,
+    plus_hovered: bool,
+    tab_bar_clicked: bool,
+    colors: &EditorColors,
+) {
+    let ctx = ui.ctx();
+    let state_id = Id::unique(TAB_POPUP_STATE_ID);
+    let prev_state = ctx.data(|d| d.get_temp::<TabHoverState>(state_id)).unwrap_or_default();
+    if prev_state == TabHoverState::default()
+        && hovered_tab.and_then(|idx| views.get(idx)).and_then(|v| v.path).is_none()
+    {
+        return;
+    }
+
+    let mut state = prev_state.clone();
+    let (now, pointer_pos, pointer_moved, any_pressed) = ctx.input(|i| {
+        let pos = i.pointer.hover_pos().or_else(|| i.pointer.interact_pos());
+        let moved = i
+            .events
+            .iter()
+            .any(|e| matches!(e, egui::Event::PointerMoved(_)));
+        (i.time, pos, moved, i.pointer.any_pressed())
+    });
+
+    let text_id = Id::unique(TAB_PATH_ID);
+    let popup_focused = ctx.memory(|m| m.has_focus(text_id));
+    let popup_dragging = ui.is_being_dragged(text_id);
+
+    if let Some(open_idx) = state.open_tab {
+        match views.get(open_idx).and_then(|v| v.path) {
+            Some(cur_path) if cur_path == state.open_path => {}
+            Some(new_path) => {
+                reset_tab_popup_text_state(ctx);
+                state.open_path = new_path.to_string();
+                state.popup_rect = None;
+            }
+            None => {
+                clear_open_tab_popup(&mut state, ctx, false);
+            }
+        }
+    }
+
+    if state.suppress_until_move && pointer_moved {
+        state.suppress_until_move = false;
+    }
+
+    if tab_bar_clicked {
+        clear_open_tab_popup(&mut state, ctx, true);
+    } else if state.open_tab.is_some() && any_pressed {
+        let pressed_inside_popup = state
+            .popup_rect
+            .zip(pointer_pos)
+            .is_some_and(|(rect, pos)| rect.expand(2.0).contains(pos));
+        if !pressed_inside_popup {
+            clear_open_tab_popup(&mut state, ctx, true);
+        }
+    }
+
+    if !popup_dragging && !tab_bar_clicked {
+        if plus_hovered {
+            clear_open_tab_popup(&mut state, ctx, false);
+        } else if let Some(h_idx) = hovered_tab {
+            if let Some(path) = views.get(h_idx).and_then(|v| v.path) {
+                if state.open_tab == Some(h_idx) {
+                    state.candidate = None;
+                } else if state.open_tab.is_some() {
+                    reset_tab_popup_text_state(ctx);
+                    state.open_tab = Some(h_idx);
+                    state.open_path = path.to_string();
+                    state.popup_rect = None;
+                    state.candidate = None;
+                } else if !state.suppress_until_move {
+                    match state.candidate {
+                        Some((c_idx, started)) if c_idx == h_idx => {
+                            let elapsed = now - started;
+                            if elapsed >= TAB_HOVER_DELAY {
+                                reset_tab_popup_text_state(ctx);
+                                state.open_tab = Some(h_idx);
+                                state.open_path = path.to_string();
+                                state.popup_rect = None;
+                                state.candidate = None;
+                            } else {
+                                ctx.request_repaint_after_secs((TAB_HOVER_DELAY - elapsed) as f32);
+                            }
+                        }
+                        _ => {
+                            state.candidate = Some((h_idx, now));
+                            ctx.request_repaint_after_secs(TAB_HOVER_DELAY as f32);
+                        }
+                    }
+                }
+            } else {
+                clear_open_tab_popup(&mut state, ctx, false);
+            }
+        } else {
+            state.candidate = None;
+            if let Some(open_idx) = state.open_tab {
+                let keep_open = popup_focused
+                    || pointer_pos.is_some_and(|pos| {
+                        let Some(&tab_rect) = tab_rects.get(open_idx) else {
+                            return false;
+                        };
+                        if tab_rect.expand(2.0).contains(pos) {
+                            return true;
+                        }
+                        match state.popup_rect {
+                            None => false,
+                            Some(p_rect) => {
+                                if p_rect.expand(6.0).contains(pos) {
+                                    return true;
+                                }
+                                let bridge = Rect::from_min_max(
+                                    egui::pos2(
+                                        tab_rect.left().min(p_rect.left()) - 2.0,
+                                        tab_rect.bottom() - 2.0,
+                                    ),
+                                    egui::pos2(
+                                        tab_rect.right().max(p_rect.right()) + 2.0,
+                                        p_rect.top() + 2.0,
+                                    ),
+                                );
+                                bridge.contains(pos)
+                            }
+                        }
+                    });
+                if !keep_open {
+                    clear_open_tab_popup(&mut state, ctx, false);
+                }
+            }
+        }
+    }
+
+    if let Some(open_idx) = state.open_tab {
+        if let (Some(&tab_rect), Some(path)) = (
+            tab_rects.get(open_idx),
+            views.get(open_idx).and_then(|v| v.path),
+        ) {
+            let popup_rect = show_tab_path_popup(ui, tab_rect, path, colors);
+            state.popup_rect = Some(popup_rect);
+        }
+    }
+
+    if state != prev_state {
+        ctx.data_mut(|d| d.insert_temp(state_id, state));
+    }
+}
+
+fn show_tab_path_popup(ui: &Ui, tab_rect: Rect, path: &str, colors: &EditorColors) -> Rect {
+    let ctx = ui.ctx();
+    let screen = ctx.content_rect();
+    let font = egui::FontId::monospace(11.5);
+    let natural_w = ctx.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(path.to_string(), font.clone(), colors.text)
+            .size()
+            .x
+    });
+    let frame = Frame::NONE
+        .fill(colors.editor_bg)
+        .stroke(Stroke::new(1.0, colors.border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(10, 6));
+    let chrome_w = frame.total_margin().sum().x;
+    let max_popup_w = (screen.width() - 16.0).max(120.0);
+    let max_text_w = (max_popup_w - chrome_w).max(80.0);
+    let padded_text_w = natural_w.ceil() + 2.0;
+    let (desired_text_w, clip_text) = if padded_text_w > max_text_w {
+        (max_text_w, true)
+    } else {
+        (padded_text_w, false)
+    };
+    let expected_popup_w = desired_text_w + chrome_w;
+    let min_x = screen.left() + 8.0;
+    let max_x = (screen.right() - expected_popup_w - 8.0).max(min_x);
+    let x = tab_rect.left().clamp(min_x, max_x);
+    let y = tab_rect.bottom() + 4.0;
+
+    let text_id = Id::unique(TAB_PATH_ID);
+    let area = egui::Area::new(Id::unique(TAB_POPUP_AREA_ID))
+        .fixed_pos(egui::pos2(x, y))
+        .order(egui::Order::Foreground)
+        .interactable(true)
+        .show(ctx, |ui| {
+            ui.visuals_mut().selection.bg_fill = colors.selection;
+            ui.visuals_mut().selection.stroke = Stroke::new(0.0, colors.text);
+            let mut slice: &str = path;
+            TextEdit::singleline(&mut slice)
+                .id(text_id)
+                .font(font)
+                .text_color(colors.text)
+                .frame(frame)
+                .min_size(Vec2::ZERO)
+                .desired_width(expected_popup_w)
+                .clip_text(clip_text)
+                .show(ui);
+        });
+    area.response.rect
 }
 
 pub enum TabAction {

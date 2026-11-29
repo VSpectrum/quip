@@ -96,6 +96,9 @@ pub fn dismiss_layers(
             return true;
         }
     }
+    if crate::chrome::dismiss_tab_popup(ui.ctx()) {
+        return true;
+    }
     if *palette_open {
         *palette_open = false;
         return true;
@@ -132,7 +135,12 @@ pub fn edit_document(
                 changed = true;
             }
             Event::Copy => {
-                if doc.has_selection() {
+                let label_selected = ui
+                    .ctx()
+                    .plugin::<egui::text_selection::LabelSelectionState>()
+                    .lock()
+                    .has_selection();
+                if !label_selected && doc.has_selection() {
                     ui.ctx().copy_text(doc.selected_text());
                 }
             }

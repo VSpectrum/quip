@@ -39,6 +39,8 @@ pub const PALETTE_ID: &str = "quip-palette";
 pub const FIND_ID: &str = "quip-find";
 /// Focus widget ID for the keyboard shortcuts search input inside Settings.
 pub const SETTINGS_FILTER_ID: &str = "quip-settings-filter";
+/// Focus widget ID for the selectable file path inside the tab hover popup.
+pub const TAB_PATH_ID: &str = "quip-tab-path";
 
 fn main() -> eframe::Result<()> {
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))

@@ -509,7 +509,7 @@ pub fn apply(ctx: &egui::Context, colors: &EditorColors) {
         visuals.code_bg_color = colors.editor_bg;
         visuals.override_text_color = Some(colors.text);
         visuals.selection.bg_fill = colors.selection;
-        visuals.selection.stroke = Stroke::NONE;
+        visuals.selection.stroke = Stroke::new(0.0, colors.text);
         visuals.text_cursor.blink = false;
         visuals.window_stroke = Stroke::new(1.0, colors.border);
         visuals.window_corner_radius = CornerRadius::same(8);

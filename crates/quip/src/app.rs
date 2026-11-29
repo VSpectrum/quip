@@ -136,6 +136,15 @@ impl Tab {
             self.title_hint.clone()
         }
     }
+
+    fn full_path(&self) -> Option<String> {
+        let path = self.path.as_ref()?;
+        if path.is_relative() {
+            Some(normalize_path(path.clone()).display().to_string())
+        } else {
+            Some(path.display().to_string())
+        }
+    }
 }
 
 struct Project {
@@ -2168,24 +2177,22 @@ impl QuipApp {
         self.pump(ui.ctx(), now);
 
         let colors = self.colors.clone();
-        let tab_views: Vec<TabView<'_>> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(index, tab)| TabView {
-                title: "",
-                active: index == self.active,
-                dirty: tab.doc.is_dirty(),
-            })
-            .collect();
-        // Titles need owned strings because TabView borrows. Rebuild below.
-        let _ = tab_views;
+        let modal_open = self.palette.open || self.settings_panel.open || self.prompt.is_some();
+        if modal_open {
+            chrome::dismiss_tab_popup(ui.ctx());
+        }
         let titles: Vec<String> = self.tabs.iter().map(Tab::name).collect();
+        let paths: Vec<Option<String>> = if modal_open {
+            vec![None; self.tabs.len()]
+        } else {
+            self.tabs.iter().map(Tab::full_path).collect()
+        };
         let views: Vec<TabView<'_>> = titles
             .iter()
             .enumerate()
             .map(|(index, title)| TabView {
                 title,
+                path: paths[index].as_deref(),
                 active: index == self.active,
                 dirty: self.tabs[index].doc.is_dirty(),
             })
@@ -4000,5 +4007,188 @@ command = "quip-smart-lsp"
 
         app.services.clients.clear();
         let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn tab_hover_popup_shows_selectable_full_file_path_and_copies_cleanly() {
+        let dir = std::env::temp_dir().join(format!("quip-tab-hover-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let file_a = dir.join("alpha.rs");
+        let file_b = dir.join("beta.rs");
+        fs::write(&file_a, "fn alpha() {}\n").expect("write alpha");
+        fs::write(&file_b, "fn beta() {}\n").expect("write beta");
+        let expected_a = normalize_path(file_a.clone()).display().to_string();
+        let expected_b = normalize_path(file_b.clone()).display().to_string();
+
+        let ctx = egui::Context::default();
+        let mut app = QuipApp::blank();
+
+        let run = |ctx: &egui::Context, input: egui::RawInput, app: &mut QuipApp| {
+            let mut out = ctx.run_ui(input, |ui| app.step(ui));
+            out.textures_delta.clear();
+            out
+        };
+
+        // 1. Welcome tab (no file path) must NOT open a popup when hovered.
+        let _ = run(&ctx, raw_input_at(0.0, Vec::new()), &mut app);
+        let tab0_pos = egui::pos2(36.0, 16.0);
+        let _ = run(
+            &ctx,
+            raw_input_at(0.1, vec![egui::Event::PointerMoved(tab0_pos)]),
+            &mut app,
+        );
+        let _ = run(&ctx, raw_input_at(0.5, Vec::new()), &mut app);
+        assert_eq!(
+            chrome::active_tab_popup_path(&ctx),
+            None,
+            "hovering a non-file tab must not show a file path popup"
+        );
+
+        // 2. Open two files + one Untitled tab.
+        app.open_path(file_a.clone());
+        app.open_path(file_b.clone());
+        app.new_tab();
+        assert_eq!(app.tabs.len(), 3);
+        app.select_tab(0);
+        // Select text in the editor buffer to ensure copying from the popup does not copy editor text.
+        app.tabs[0].doc.select_all();
+
+        let _ = run(
+            &ctx,
+            raw_input_at(1.0, vec![egui::Event::PointerMoved(egui::pos2(300.0, 300.0))]),
+            &mut app,
+        );
+
+        // 3. Hover over Tab 0 (`alpha.rs`): after the hover delay, popup displays full path to `alpha.rs`.
+        let _ = run(
+            &ctx,
+            raw_input_at(1.1, vec![egui::Event::PointerMoved(tab0_pos)]),
+            &mut app,
+        );
+        assert_eq!(chrome::active_tab_popup_path(&ctx), None);
+        let _ = run(&ctx, raw_input_at(1.4, Vec::new()), &mut app);
+        assert_eq!(
+            chrome::active_tab_popup_path(&ctx).as_deref(),
+            Some(expected_a.as_str()),
+            "hovering file tab must open popup with the file's full path"
+        );
+
+        // 4. Move pointer across the gap down into the popup (around y = 46):
+        //    popup stays open and sets the text selection I-beam cursor.
+        let gap_pos = egui::pos2(36.0, 34.0);
+        let _ = run(
+            &ctx,
+            raw_input_at(1.45, vec![egui::Event::PointerMoved(gap_pos)]),
+            &mut app,
+        );
+        assert_eq!(
+            chrome::active_tab_popup_path(&ctx).as_deref(),
+            Some(expected_a.as_str()),
+            "moving across the gap between tab and popup must keep popup open"
+        );
+
+        let popup_pos = egui::pos2(40.0, 46.0);
+        let out_popup_hover = run(
+            &ctx,
+            raw_input_at(1.5, vec![egui::Event::PointerMoved(popup_pos)]),
+            &mut app,
+        );
+        assert_eq!(
+            chrome::active_tab_popup_path(&ctx).as_deref(),
+            Some(expected_a.as_str())
+        );
+        assert_eq!(
+            out_popup_hover.platform_output.cursor_icon,
+            egui::CursorIcon::Text,
+            "hovering the path popup must show the selectable text cursor"
+        );
+
+        // 5. Drag-select across the full popup (even dragging past the right edge of the popup),
+        //    release outside the popup, and press Copy (`⌘C`): must copy the full file path!
+        let drag_start = egui::pos2(12.0, 46.0);
+        let drag_end = egui::pos2(950.0, 46.0);
+        let _ = run(
+            &ctx,
+            raw_input_at(
+                1.6,
+                vec![
+                    egui::Event::PointerMoved(drag_start),
+                    egui::Event::PointerButton {
+                        pos: drag_start,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ),
+            &mut app,
+        );
+        let _ = run(
+            &ctx,
+            raw_input_at(1.65, vec![egui::Event::PointerMoved(drag_end)]),
+            &mut app,
+        );
+        let _ = run(
+            &ctx,
+            raw_input_at(
+                1.7,
+                vec![egui::Event::PointerButton {
+                    pos: drag_end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ),
+            &mut app,
+        );
+        assert_eq!(
+            chrome::active_tab_popup_path(&ctx).as_deref(),
+            Some(expected_a.as_str()),
+            "popup must remain open after drag-selecting even if pointer released outside popup rect"
+        );
+
+        let out_copy = run(&ctx, raw_input_at(1.75, vec![egui::Event::Copy]), &mut app);
+        let copied: Vec<String> = out_copy
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            copied,
+            vec![expected_a.clone()],
+            "copying with popup path selected must copy the full file path and not editor text"
+        );
+
+        // 6. Sliding onto Tab 1 (`beta.rs`) switches the popup immediately to `beta.rs`,
+        //    and sliding onto Tab 2 (`Untitled`) closes it.
+        let tab1_pos = egui::pos2(130.0, 16.0);
+        let _ = run(
+            &ctx,
+            raw_input_at(1.8, vec![egui::Event::PointerMoved(tab1_pos)]),
+            &mut app,
+        );
+        assert_eq!(
+            chrome::active_tab_popup_path(&ctx).as_deref(),
+            Some(expected_b.as_str()),
+            "moving onto another file tab must switch popup to that tab's full path"
+        );
+
+        // Escape dismisses the open popup cleanly.
+        let _ = run(
+            &ctx,
+            key_input_at(1.9, egui::Key::Escape, egui::Modifiers::NONE, None),
+            &mut app,
+        );
+        assert_eq!(
+            chrome::active_tab_popup_path(&ctx),
+            None,
+            "pressing Escape must dismiss the tab path popup"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
