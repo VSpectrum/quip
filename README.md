@@ -8,6 +8,7 @@ Quip is a Rust workspace:
 - `quip-syntax` is tree-sitter. It turns a grammar into color and an abstract syntax tree.
 - `quip-lsp` speaks the Language Server Protocol over stdio.
 - `quip-extensions` loads feature files: a language, a language server, and an optional linter.
+- `quip-project` is the workspace folder model: cached collapsible file tree, file index, and fuzzy matching.
 - `quip` is the window.
 - `quip-bench` is the automated performance benchmark and `< 1% CPU` regression suite.
 
@@ -33,8 +34,9 @@ Open a saved `.rs` file inside a Cargo project and, if `rust-analyzer` is on you
 | `quip-syntax` | `tree-sitter`, `tree-sitter-rust`, `tree-sitter-python` | Incremental CST parsing, highlight query execution, and AST formatting |
 | `quip-lsp` | `serde_json`, `log` | JSON-RPC framing (`Content-Length`) and LSP message serialization |
 | `quip-extensions` | `serde`, `serde_json`, `toml`, `thiserror` | Parsing `quip.toml` feature manifests and JSON-line linter stdout |
-| `quip` | `eframe`, `egui`, `rfd`, `env_logger`, `log` | Immediate-mode native macOS GUI window, file dialogs, and logging |
-| `quip-bench` | *(internal `quip-core` & `quip-syntax` only)* | Zero-dependency release timing & CPU budget enforcement |
+| `quip-project` | *(none)* | Cached workspace directory tree, file indexer, and case-insensitive fuzzy matcher |
+| `quip` | `eframe`, `egui`, `rfd`, `serde`, `toml`, `env_logger`, `log` | Immediate-mode native macOS GUI window, sidebar tree, settings, file dialogs, and logging |
+| `quip-bench` | *(internal `quip-core`, `quip-syntax`, `quip-project` only)* | Zero-dependency release timing & CPU budget enforcement |
 
 ### Optional External Language Tools
 - **Rust LSP**: `rust-analyzer` on `PATH` (provides completions and live diagnostics for `.rs` files).
@@ -52,6 +54,9 @@ cargo run -p quip
 
 # Run with optimized release performance (recommended for daily use)
 cargo run --release -p quip
+
+# Open a project folder directly with the left-hand file tree visible
+cargo run --release -p quip -- .
 
 # Run with debug logging enabled for LSP traffic and feature loading
 RUST_LOG=debug cargo run --release -p quip
@@ -73,7 +78,7 @@ Always run performance checks with **`--release`** so timing assertions measure 
 # 1. Run the headless egui UI performance & zero-idle-repaint regression tests
 cargo test --release -p quip
 
-# 2. Run the 216-metric buffer, viewport & syntax benchmark test suite (asserts < 1.00% CPU)
+# 2. Run the 236-metric buffer, viewport, syntax & workspace benchmark suite (asserts < 1.00% CPU)
 cargo test --release -p quip-bench -- --nocapture
 
 # 3. Run the standalone benchmark binary (prints CSV and exits non-zero if any metric >= 1.00% CPU)
@@ -119,10 +124,16 @@ cargo run --release -p quip-bench
     │       │                          # project root marker resolution, and JSON-line linter runner)
     │       └── python.rs              # PythonInterpreter discovery (.venv, venv, .venvs, .envs, PATH),
     │                                  # bundled server resolution, and Jedi/Pyright LSP settings
+    ├── quip-project/                  # Headless workspace folder tree, file index & fuzzy matching
+    │   ├── Cargo.toml
+    │   └── src/
+    │       ├── lib.rs                 # FileTree (lazy per-directory caching, expand/collapse/reveal)
+    │       │                          # and bounded workspace file scanner
+    │       └── fuzzy.rs               # Case-insensitive fuzzy scorer shared by palettes & settings
     ├── quip/                          # Native macOS GUI editor application
     │   ├── Cargo.toml
     │   └── src/
-    │       ├── main.rs                # Binary entry point, env_logger setup, eframe window options
+    │       ├── main.rs                # Binary entry point, CLI path args, eframe window options
     │       ├── app.rs                 # QuipApp state, multi-tab management, debounced LSP sync,
     │       │                          # Python interpreter switching, file dialogs, and headless
     │       │                          # egui UI performance regression tests
@@ -132,34 +143,45 @@ cargo run --release -p quip-bench
     │       ├── chrome.rs              # Surrounding UI chrome: tab bar, status bar, fuzzy command /
     │       │                          # file / feature / interpreter palette, find bar, syntax tree
     │       │                          # panel, unsaved prompt, and empty state
-    │       ├── input.rs               # Keyboard shortcut routing, focus targets, escape dismissal,
-    │       │                          # clipboard cut/copy/paste, and macOS movement keys
-    │       ├── project.rs             # Workspace directory scanner and collapsible sidebar tree
+    │       ├── input.rs               # Focus targets, escape dismissal, clipboard cut/copy/paste,
+    │       │                          # and macOS movement keys
+    │       ├── keymap.rs              # Remappable Chord/Keymap model, conflict checks & recorder
+    │       ├── project.rs             # Viewport-virtualized collapsible sidebar file tree UI (⌘B)
+    │       ├── settings.rs            # Persistent settings.toml and Settings overlay (⌘,)
     │       └── theme.rs               # Classic (light) and Twilight (dark) editor color themes
     └── quip-bench/                    # Codified performance benchmark & CPU budget enforcement
         ├── Cargo.toml
         └── src/
-            └── main.rs                # 216-metric benchmark suite across file sizes (4 KB - 1 MB)
-                                       # and languages, enforcing < 1.00% CPU usage
+            └── main.rs                # 236-metric benchmark suite across file sizes (4 KB - 1 MB),
+                                       # languages, and workspace trees (50 - 4,000 files)
 ```
 
 ---
 
-## Shortcuts
+## Shortcuts & Settings (`⌘,`)
 
-| | |
+Press **`⌘,`** (or run **Settings** / **Keyboard Shortcuts** from the command palette) to open the Settings panel. Every command shortcut below can be remapped, given additional bindings, unbound, or restored to its default in **Settings → Keyboard Shortcuts**; customizations persist to `~/Library/Application Support/Quip/settings.toml`.
+
+| Default | Command |
 | --- | --- |
-| ⌘⇧P | Command palette |
-| ⌘T or ⌘P | Go to file |
+| ⌘⇧P | Command palette (commands, workspace files, or `goto <line>`) |
+| ⌘P | Go to file |
+| ⌃G | Go to line (places cursor at end of line) |
+| ⌘, | Settings (General, Appearance & Color Profiles, Keyboard Shortcuts) |
+| ⌥Z | Toggle word wrap |
+| *(palette / settings)* | Toggle notebook dashed line separators |
+| *(palette / settings)* | Select color profile / Toggle Day & Night profile |
+| ⌘T or ⌘N | New blank tab (`Untitled`, no extension assumed) |
+| ⌥A or ⌥⌘← | Previous tab |
+| ⌥D or ⌥⌘→ | Next tab |
 | ⌘O | Open file |
-| ⌘⇧O | Open folder |
-| ⌘N | New file |
+| ⌘⇧O | Open folder (shows the left file tree) |
+| ⌘B | Toggle file tree sidebar |
 | ⌘S | Save |
 | ⌘⇧S | Save as |
 | ⌘W | Close tab |
 | ⌘F | Find |
 | ⌘G / ⌘⇧G | Find next / previous |
-| ⌘B | Sidebar |
 | ⌘⇧A | Syntax tree |
 | ⌃Space | Completion |
 | ⌘Z / ⌘⇧Z | Undo / redo |
@@ -197,14 +219,15 @@ Quip is engineered to keep single-core CPU usage **below 1.00%** (`< 1,250 µs` 
 2. **$O(1)$ Column & Undo/Redo Tracking**: `Document` maintains `max_columns`, `widest_line`, and `runner_up_columns` incrementally on edits and snapshots them inside `HistoryEntry`, avoiding full-buffer scans on typing, backspacing, undo, or redo.
 3. **Parallel Large-File Loading**: Files `>= 250 KB` are split across newline boundaries and built in parallel across persistent worker threads before joining ropes in $O(\log N)$.
 4. **Local-Window Incremental Tree-Sitter Highlighting**: Keystrokes update an in-place document cache and re-parse/re-query only the local line window around the edit (`SyntaxEngine::highlight_into`), preventing mid-keystroke syntax errors from cascading across large files.
-5. **$O(\log N)$ Viewport Rendering**: `editor::show` only lays out lines visible in the scroll viewport and binary-searches (`partition_point`) highlight spans for each visible line.
+5. **$O(\log N)$ Viewport Rendering & Virtualized Sidebar**: `editor::show` only lays out lines visible in the scroll viewport and binary-searches (`partition_point`) highlight spans for each visible line; `project::show_tree` caches directory reads in `quip-project::FileTree` (zero filesystem I/O during frame rendering) and uses `ScrollArea::show_rows` so only visible tree rows are painted.
 
 ### Codified Regression Test Coverage
-- **`crates/quip-bench/src/main.rs`** (`cargo test --release -p quip-bench`): Runs 216 metrics across `4 KB`, `64 KB`, `256 KB`, and `1 MB` files and 6 content profiles (`plain`, `rust`, `python`, `json`, `markdown`, `unicode`), asserting every metric stays `< 1.00% CPU`.
+- **`crates/quip-bench/src/main.rs`** (`cargo test --release -p quip-bench`): Runs 236 metrics across `4 KB`, `64 KB`, `256 KB`, and `1 MB` files (6 content profiles) plus `50` – `4,000`-file workspace trees (`tree_open`, `tree_expand_collapse`, `tree_cached_rows`, `tree_reveal`, `palette_fuzzy_filter`), asserting every metric stays `< 1.00% CPU`.
 - **`crates/quip/src/app.rs`** (`cargo test --release -p quip`): Runs headless `egui::Context::run_ui` tests verifying:
-  - `idle_ui_does_not_schedule_continuous_repaints` (`repaint_delay > 60s` when idle).
+  - `idle_ui_does_not_schedule_continuous_repaints` & `idle_ui_with_file_tree_and_settings_schedules_no_repaints_or_disk_reads` (`repaint_delay > 60s` and zero disk reads when idle).
   - `ui_frames_and_typing_stay_under_one_percent_cpu` (full UI frame pass during idle, live typing, and backspacing across `4 KB` – `1 MB` in `plain`, `rust`, and `python`).
-  - `ui_find_and_command_palette_stay_under_one_percent_cpu` (active Find bar search on `256 KB` and Command Palette fuzzy file filtering across `4,000` project files).
+  - `ui_find_and_command_palette_stay_under_one_percent_cpu` (active Find bar search on `256 KB` and `Go to File` fuzzy filtering across `4,000` project files).
+  - `ui_sidebar_settings_and_tab_switching_stay_under_one_percent_cpu` (live typing with an expanded workspace file tree open, `⌥D` tab switching across `256 KB` buffers, Command Palette workspace file search, and the Settings → Keyboard Shortcuts panel).
 
 ### Current Release Benchmark Metrics (`quip-bench`)
 
@@ -229,3 +252,11 @@ Quip is engineered to keep single-core CPU usage **below 1.00%** (`< 1,250 µs` 
 | **`syntax_tree`** | Rust | `210–246 µs` (**0.17–0.20%**) | `232–265 µs` (**0.19–0.21%**) | `293–329 µs` (**0.23–0.26%**) | `380–438 µs` (**0.30–0.35%**) |
 | **`syntax_tree`** | Python | `171–185 µs` (**0.14–0.15%**) | `178–194 µs` (**0.14–0.16%**) | `202–221 µs` (**0.16–0.18%**) | `311–319 µs` (**0.25–0.26%**) |
 | **Idle Focused Window** | All 6 Languages | `0 µs` (**0.00%**) | `0 µs` (**0.00%**) | `0 µs` (**0.00%**) | `0 µs` (**0.00%**) |
+
+| Workspace Operation | 50 Files (`µs` / CPU%) | 500 Files (`µs` / CPU%) | 2,000 Files (`µs` / CPU%) | 4,000 Files (`µs` / CPU%) |
+| :--- | :--- | :--- | :--- | :--- |
+| **`tree_open`** (lazy root) | `30–40 µs` (**0.03%**) | `30–40 µs` (**0.03%**) | `45–60 µs` (**0.04%**) | `60–80 µs` (**0.06%**) |
+| **`tree_expand_collapse`** | `4–6 µs` (**0.00%**) | `5–8 µs` (**0.00%**) | `9–14 µs` (**0.01%**) | `12–18 µs` (**0.01%**) |
+| **`tree_cached_rows`** (steady frame) | `0 µs` (**0.00%**) | `0 µs` (**0.00%**) | `0 µs` (**0.00%**) | `0 µs` (**0.00%**) |
+| **`tree_reveal`** (active file) | `4–6 µs` (**0.00%**) | `5–8 µs` (**0.00%**) | `8–13 µs` (**0.01%**) | `11–18 µs` (**0.01%**) |
+| **`palette_fuzzy_filter`** | `2–4 µs` (**0.00%**) | `15–22 µs` (**0.01%**) | `75–95 µs` (**0.07%**) | `160–195 µs` (**0.14%**) |

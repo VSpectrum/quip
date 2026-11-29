@@ -3,7 +3,7 @@
 //! - **Status bar** ([`status`]): Active language, clickable Python interpreter selector,
 //!   LSP connection status, caret `Ln, Col`, line ending (`LF`/`CRLF`/`CR`), and diagnostics.
 //! - **Command / File / Feature / Interpreter Palette** ([`palette`]): Fuzzy-filtered
-//!   modal overlay (`⌘⇧P`, `⌘T`).
+//!   modal overlay (`⌘⇧P`, `⌘P`) backed by [`quip_project::fuzzy`].
 //! - **Find bar** ([`find_bar`] & [`FindState`]): Incremental substring search (`⌘F`, `⌘G`, `⌘⇧G`).
 //! - **Syntax Tree inspector** ([`syntax_tree`]): Bottom collapsible panel (`⌘⇧A`) showing
 //!   the Tree-sitter S-expression AST.
@@ -12,6 +12,7 @@
 use std::path::PathBuf;
 
 use quip_core::{Diagnostic, Document, Severity};
+use quip_project::fuzzy::score_lower;
 use quip_syntax::SyntaxTree;
 use egui::{
     Align2, Color32, CornerRadius, Frame, Id, Key, Margin, Rect, RichText, ScrollArea, Sense,
@@ -19,6 +20,7 @@ use egui::{
 };
 
 use crate::input::Command;
+use crate::keymap::{Keymap, ACTIONS};
 use crate::theme::EditorColors;
 use crate::{FIND_ID, PALETTE_ID};
 
@@ -26,6 +28,8 @@ use crate::{FIND_ID, PALETTE_ID};
 pub enum PaletteMode {
     Commands,
     Files,
+    GoToLine,
+    ColorProfiles,
     Features,
     Interpreters,
 }
@@ -51,38 +55,70 @@ impl Default for Palette {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaletteChoice {
     Command(Command),
     Open(PathBuf),
+    GoToLine(usize),
+    ColorProfile(String),
     Python(PathBuf),
 }
 
-pub struct CommandRow {
-    pub label: &'static str,
-    pub shortcut: &'static str,
-    pub command: Command,
+/// Parses a `goto <line>` style query into a 1-based line number.
+///
+/// Accepts `goto 354`, `goto:354`, `goto #354`, `goto line 354`, `go to 354`, `go to line 354`,
+/// `line 354`, `ln 354`, and `:354`. When `allow_bare` is `true` (inside `Go to Line` mode),
+/// bare integers like `354` are accepted as well.
+pub fn parse_goto_line(query: &str, allow_bare: bool) -> Option<usize> {
+    let trimmed = query.trim().trim_start_matches('>').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if allow_bare {
+        let candidate = trimmed.trim_start_matches('#').trim();
+        if !candidate.is_empty() && candidate.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(num) = candidate.parse::<usize>() {
+                return Some(num.max(1));
+            }
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix(':') {
+        r
+    } else if let Some(r) = lower.strip_prefix("goto") {
+        if !r.starts_with([' ', ':', '#']) {
+            return None;
+        }
+        let r = r.trim_start_matches([' ', ':']);
+        r.strip_prefix("line").map_or(r, |after| after.trim_start_matches([' ', ':']))
+    } else if let Some(r) = lower.strip_prefix("go to") {
+        if !r.starts_with([' ', ':', '#']) {
+            return None;
+        }
+        let r = r.trim_start_matches([' ', ':']);
+        r.strip_prefix("line").map_or(r, |after| after.trim_start_matches([' ', ':']))
+    } else if let Some(r) = lower.strip_prefix("line").or_else(|| lower.strip_prefix("ln")) {
+        if !r.starts_with([' ', ':', '#']) {
+            return None;
+        }
+        r.trim_start_matches([' ', ':'])
+    } else {
+        return None;
+    };
+    let digits = rest.trim().trim_start_matches('#').trim();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<usize>().ok().map(|n| n.max(1))
 }
 
-pub fn command_rows() -> &'static [CommandRow] {
-    &[
-        CommandRow { label: "Go to File", shortcut: "⌘T", command: Command::GoToFile },
-        CommandRow { label: "Open File…", shortcut: "⌘O", command: Command::OpenFile },
-        CommandRow { label: "Open Folder…", shortcut: "⌘⇧O", command: Command::OpenFolder },
-        CommandRow { label: "New File", shortcut: "⌘N", command: Command::NewFile },
-        CommandRow { label: "Save", shortcut: "⌘S", command: Command::Save },
-        CommandRow { label: "Save As…", shortcut: "⌘⇧S", command: Command::SaveAs },
-        CommandRow { label: "Close Tab", shortcut: "⌘W", command: Command::CloseTab },
-        CommandRow { label: "Find", shortcut: "⌘F", command: Command::Find },
-        CommandRow { label: "Find Next", shortcut: "⌘G", command: Command::FindNext },
-        CommandRow { label: "Find Previous", shortcut: "⌘⇧G", command: Command::FindPrev },
-        CommandRow { label: "Toggle Sidebar", shortcut: "⌘B", command: Command::ToggleSidebar },
-        CommandRow { label: "Toggle Syntax Tree", shortcut: "⌘⇧A", command: Command::ToggleSyntax },
-        CommandRow { label: "Reload Features", shortcut: "", command: Command::ReloadFeatures },
-        CommandRow { label: "Restart Language Server", shortcut: "", command: Command::RestartLanguageServer },
-        CommandRow { label: "Select Python Interpreter", shortcut: "", command: Command::SelectPython },
-        CommandRow { label: "Show Loaded Features", shortcut: "", command: Command::ShowFeatures },
-    ]
+fn shortcut_summary(keymap: &Keymap, command: Command) -> String {
+    let chords = keymap.chords(command);
+    match chords.len() {
+        0 => String::new(),
+        1 => chords[0].label(),
+        _ => format!("{}  ·  {}", chords[0].label(), chords[1].label()),
+    }
 }
 
 pub struct FeatureRow {
@@ -235,7 +271,7 @@ pub struct TabView<'a> {
     pub dirty: bool,
 }
 
-pub fn tabs(ui: &mut Ui, views: &[TabView<'_>], colors: &EditorColors) -> TabAction {
+pub fn tabs(ui: &mut Ui, views: &[TabView<'_>], new_tab_hint: &str, colors: &EditorColors) -> TabAction {
     let mut action = TabAction::None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
@@ -280,6 +316,30 @@ pub fn tabs(ui: &mut Ui, views: &[TabView<'_>], colors: &EditorColors) -> TabAct
                 action = TabAction::Select(index);
             }
         }
+        let (plus_rect, plus_resp) = ui.allocate_exact_size(Vec2::new(28.0, 30.0), Sense::click());
+        if plus_resp.hovered() {
+            ui.painter().rect_filled(plus_rect, 0.0, colors.hover);
+        }
+        ui.painter().text(
+            plus_rect.center(),
+            Align2::CENTER_CENTER,
+            "+",
+            egui::FontId::proportional(15.0),
+            colors.muted,
+        );
+        let clicked = if plus_resp.hovered() {
+            let tip = if new_tab_hint.is_empty() {
+                "New Tab".to_string()
+            } else {
+                format!("New Tab ({new_tab_hint})")
+            };
+            plus_resp.on_hover_text(tip).clicked()
+        } else {
+            plus_resp.clicked()
+        };
+        if clicked {
+            action = TabAction::New;
+        }
     });
     action
 }
@@ -288,11 +348,13 @@ pub enum TabAction {
     None,
     Select(usize),
     Close(usize),
+    New,
 }
 
 pub enum StatusAction {
     None,
     SelectInterpreter,
+    GoToLine,
 }
 
 pub fn status(
@@ -324,10 +386,23 @@ pub fn status(
         }
         dot(ui, colors);
         ui.label(RichText::new(server).size(11.5).color(colors.muted));
-        dot(ui, colors);
-        ui.label(RichText::new(position).size(11.5).color(colors.muted));
-        dot(ui, colors);
-        ui.label(RichText::new(ending).size(11.5).color(colors.muted));
+        if !position.is_empty() {
+            dot(ui, colors);
+            let pos_resp = ui.add(
+                egui::Label::new(RichText::new(position).size(11.5).color(colors.muted))
+                    .sense(Sense::click()),
+            );
+            if pos_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if pos_resp.clicked() {
+                action = StatusAction::GoToLine;
+            }
+        }
+        if !ending.is_empty() {
+            dot(ui, colors);
+            ui.label(RichText::new(ending).size(11.5).color(colors.muted));
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(10.0);
             if let Some(diagnostic) = diagnostic {
@@ -418,10 +493,12 @@ pub fn find_bar(ui: &mut Ui, find: &mut FindState, colors: &EditorColors) -> boo
 pub fn palette(
     ui: &mut Ui,
     state: &mut Palette,
-    commands: &[CommandRow],
+    keymap: &Keymap,
     files: &[(String, PathBuf)],
     features: &[FeatureRow],
     interpreters: &[InterpreterRow],
+    color_profiles: &[InterpreterRow],
+    doc_lines: Option<(usize, usize)>,
     colors: &EditorColors,
 ) -> Option<PaletteChoice> {
     if !state.open {
@@ -440,10 +517,20 @@ pub fn palette(
                 .show(ui, |ui| {
                     ui.set_min_width(520.0);
                     let hint = match state.mode {
-                        PaletteMode::Commands => "Command",
-                        PaletteMode::Files => "Go to file",
-                        PaletteMode::Features => "Features",
-                        PaletteMode::Interpreters => "Python interpreter",
+                        PaletteMode::Commands if !files.is_empty() => {
+                            "Command, file, or goto <line>".to_string()
+                        }
+                        PaletteMode::Commands => "Command or goto <line>".to_string(),
+                        PaletteMode::Files => "Go to file".to_string(),
+                        PaletteMode::GoToLine => match doc_lines {
+                            Some((cur, total)) => {
+                                format!("Go to line (1–{total}, currently Ln {cur})")
+                            }
+                            None => "Go to line".to_string(),
+                        },
+                        PaletteMode::ColorProfiles => "Select color profile".to_string(),
+                        PaletteMode::Features => "Features".to_string(),
+                        PaletteMode::Interpreters => "Python interpreter".to_string(),
                     };
                     let previous_query = state.query.clone();
                     let response = ui.add(
@@ -461,7 +548,15 @@ pub fn palette(
                         state.index = 0;
                     }
                     ui.add_space(6.0);
-                    let items = filtered(state, commands, files, features, interpreters);
+                    let items = filtered(
+                        state,
+                        keymap,
+                        files,
+                        features,
+                        interpreters,
+                        color_profiles,
+                        doc_lines,
+                    );
                     if !items.is_empty() && state.index >= items.len() {
                         state.index = items.len() - 1;
                     }
@@ -535,15 +630,45 @@ struct Row {
     choice: PaletteChoice,
 }
 
+fn goto_detail(line: usize, doc_lines: Option<(usize, usize)>) -> String {
+    match doc_lines {
+        Some((_, total)) if line > total => format!("end of line {total} (last line)"),
+        Some((_, total)) => format!("end of line  ·  1–{total}"),
+        None => "end of line".to_string(),
+    }
+}
+
 fn filtered(
     state: &Palette,
-    commands: &[CommandRow],
+    keymap: &Keymap,
     files: &[(String, PathBuf)],
     features: &[FeatureRow],
     interpreters: &[InterpreterRow],
+    color_profiles: &[InterpreterRow],
+    doc_lines: Option<(usize, usize)>,
 ) -> Vec<Row> {
-    let needle = state.query.to_lowercase();
+    if state.mode == PaletteMode::GoToLine {
+        if let Some(line) = parse_goto_line(&state.query, true) {
+            return vec![Row {
+                title: format!("Go to Line {line}"),
+                detail: goto_detail(line, doc_lines),
+                shortcut: String::new(),
+                choice: PaletteChoice::GoToLine(line),
+            }];
+        }
+        return Vec::new();
+    }
+
     if state.mode == PaletteMode::Files {
+        let needle = state.query.trim().to_lowercase();
+        if let Some(line) = parse_goto_line(&needle, false) {
+            return vec![Row {
+                title: format!("Go to Line {line}"),
+                detail: goto_detail(line, doc_lines),
+                shortcut: String::new(),
+                choice: PaletteChoice::GoToLine(line),
+            }];
+        }
         if needle.is_empty() {
             return files
                 .iter()
@@ -578,24 +703,99 @@ fn filtered(
             .collect();
     }
 
-    let mut rows = Vec::new();
-    match state.mode {
-        PaletteMode::Commands => {
-            for command in commands {
-                if let Some(score) = score_lower(command.label, &needle) {
-                    rows.push((
-                        score,
-                        Row {
-                            title: command.label.to_string(),
-                            detail: String::new(),
-                            shortcut: command.shortcut.to_string(),
-                            choice: PaletteChoice::Command(command.command.clone()),
-                        },
-                    ));
-                }
+    if state.mode == PaletteMode::Commands {
+        let commands_only = state.query.trim_start().starts_with('>');
+        let raw = if commands_only {
+            state.query.trim_start().trim_start_matches('>').trim()
+        } else {
+            state.query.trim()
+        };
+        let needle = raw.to_lowercase();
+
+        if needle.is_empty() {
+            return ACTIONS
+                .iter()
+                .filter(|action| action.listed)
+                .map(|action| Row {
+                    title: action.label.to_string(),
+                    detail: String::new(),
+                    shortcut: shortcut_summary(keymap, action.command),
+                    choice: PaletteChoice::Command(action.command),
+                })
+                .collect();
+        }
+
+        let mut out = Vec::new();
+        if let Some(line) = parse_goto_line(raw, false) {
+            out.push(Row {
+                title: format!("Go to Line {line}"),
+                detail: goto_detail(line, doc_lines),
+                shortcut: String::new(),
+                choice: PaletteChoice::GoToLine(line),
+            });
+        }
+
+        let goto_prefix = matches!(needle.as_str(), "goto" | "go to" | "goto line" | "go to line" | ":");
+        let mut cmd_rows = Vec::new();
+        for action in ACTIONS.iter().filter(|action| action.listed) {
+            let boosted = if goto_prefix && action.command == Command::GoToLine {
+                Some(-1)
+            } else {
+                score_lower(action.label, &needle)
+            };
+            if let Some(score) = boosted {
+                let detail = if goto_prefix && action.command == Command::GoToLine {
+                    "Type goto <line>, e.g. goto 354".to_string()
+                } else {
+                    String::new()
+                };
+                let shortcut = if detail.is_empty() {
+                    shortcut_summary(keymap, action.command)
+                } else {
+                    String::new()
+                };
+                cmd_rows.push((
+                    score,
+                    Row {
+                        title: action.label.to_string(),
+                        detail,
+                        shortcut,
+                        choice: PaletteChoice::Command(action.command),
+                    },
+                ));
             }
         }
-        PaletteMode::Files => {}
+        cmd_rows.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.title.len().cmp(&right.1.title.len())));
+        out.extend(cmd_rows.into_iter().map(|(_, row)| row));
+
+        if !commands_only && !files.is_empty() && out.len() < 80 {
+            let remaining = 80 - out.len();
+            let mut hits: Vec<(i32, usize, usize)> = Vec::new();
+            for (idx, (label, _)) in files.iter().enumerate() {
+                if let Some(s) = score_lower(label, &needle) {
+                    hits.push((s, label.len(), idx));
+                }
+            }
+            hits.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            hits.truncate(remaining);
+            for (_, _, idx) in hits {
+                let (label, path) = &files[idx];
+                out.push(Row {
+                    title: label.clone(),
+                    detail: "File".to_string(),
+                    shortcut: String::new(),
+                    choice: PaletteChoice::Open(path.clone()),
+                });
+            }
+        }
+        out.truncate(80);
+        return out;
+    }
+
+    let needle = state.query.trim().to_lowercase();
+    let mut rows = Vec::new();
+    match state.mode {
+        PaletteMode::Commands | PaletteMode::Files | PaletteMode::GoToLine => {}
         PaletteMode::Features => {
             for feature in features {
                 if let Some(score) = score_lower(&feature.name, &needle) {
@@ -626,90 +826,33 @@ fn filtered(
                 }
             }
         }
+        PaletteMode::ColorProfiles => {
+            for profile in color_profiles {
+                if let Some(score) = score_lower(&profile.label, &needle) {
+                    rows.push((
+                        score,
+                        Row {
+                            title: profile.label.clone(),
+                            detail: profile.detail.clone(),
+                            shortcut: String::new(),
+                            choice: profile.choice.clone(),
+                        },
+                    ));
+                }
+            }
+        }
     }
     rows.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.title.len().cmp(&right.1.title.len())));
     rows.truncate(80);
     rows.into_iter().map(|(_, row)| row).collect()
 }
 
-fn score_lower(haystack: &str, needle: &str) -> Option<i32> {
-    if needle.is_empty() {
-        return Some(10);
-    }
-    if haystack.is_ascii() && needle.is_ascii() {
-        let hb = haystack.as_bytes();
-        let nb = needle.as_bytes();
-        if nb.len() > hb.len() || !subsequence_ascii_ci(hb, nb) {
-            return None;
-        }
-        if hb.len() == nb.len() && hb.eq_ignore_ascii_case(nb) {
-            return Some(0);
-        }
-        if hb[..nb.len()].eq_ignore_ascii_case(nb) {
-            return Some(1);
-        }
-        if contains_ascii_ci(hb, nb) {
-            return Some(2);
-        }
-        return Some(3);
-    }
-    let hay = haystack.to_lowercase();
-    if hay == needle {
-        Some(0)
-    } else if hay.starts_with(needle) {
-        Some(1)
-    } else if hay.contains(needle) {
-        Some(2)
-    } else if subsequence(&hay, needle) {
-        Some(3)
-    } else {
-        None
-    }
-}
-
-fn subsequence_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
-    let mut h_idx = 0usize;
-    for &nb in needle {
-        let mut found = false;
-        while h_idx < haystack.len() {
-            let hb = haystack[h_idx].to_ascii_lowercase();
-            h_idx += 1;
-            if hb == nb {
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            return false;
-        }
-    }
-    true
-}
-
-fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
-    let first = needle[0];
-    let end = haystack.len() - needle.len();
-    let mut i = 0usize;
-    while i <= end {
-        if haystack[i].to_ascii_lowercase() == first
-            && haystack[i..i + needle.len()].eq_ignore_ascii_case(needle)
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn subsequence(haystack: &str, needle: &str) -> bool {
-    let mut rest = haystack.chars();
-    needle.chars().all(|ch| rest.any(|next| next == ch))
-}
-
 fn empty_palette(mode: PaletteMode) -> &'static str {
     match mode {
-        PaletteMode::Commands => "No matching commands",
+        PaletteMode::Commands => "No matching commands or files",
         PaletteMode::Files => "No matching files. Open a folder to search a project.",
+        PaletteMode::GoToLine => "Type a line number (e.g. 354 or goto 354) and press Enter",
+        PaletteMode::ColorProfiles => "No matching color profiles",
         PaletteMode::Features => "No features loaded",
         PaletteMode::Interpreters => "No Python interpreters found",
     }
@@ -748,14 +891,29 @@ pub fn unsaved(ui: &mut Ui, filename: &str, colors: &EditorColors) -> Option<Pro
     action
 }
 
-pub fn empty_state(ui: &mut Ui, colors: &EditorColors) {
+pub fn empty_state(ui: &mut Ui, keymap: &Keymap, colors: &EditorColors) {
     ui.vertical_centered(|ui| {
         ui.add_space(ui.available_height() * 0.38);
         ui.label(RichText::new("Quip").size(22.0).color(colors.text));
         ui.add_space(6.0);
-        ui.label(RichText::new("Open a file, or make a new one.").size(13.0).color(colors.muted));
+        ui.label(RichText::new("Open a file or folder, or make a new tab.").size(13.0).color(colors.muted));
         ui.add_space(10.0);
-        ui.label(RichText::new("⌘O  open    ⌘N  new    ⌘⇧P  commands").size(12.0).color(colors.muted));
+        let mut hints = Vec::new();
+        for (cmd, name) in [
+            (Command::OpenFile, "open"),
+            (Command::OpenFolder, "folder"),
+            (Command::NewTab, "new tab"),
+            (Command::CommandPalette, "commands"),
+            (Command::OpenSettings, "settings"),
+        ] {
+            let key = keymap.label(cmd);
+            if !key.is_empty() {
+                hints.push(format!("{key}  {name}"));
+            }
+        }
+        if !hints.is_empty() {
+            ui.label(RichText::new(hints.join("    ")).size(12.0).color(colors.muted));
+        }
     });
 }
 
@@ -774,4 +932,67 @@ fn truncate(text: &str, max_chars: usize) -> String {
     let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keymap::Chord;
+
+    #[test]
+    fn command_palette_matches_workspace_files_and_reflects_remapped_keys() {
+        let mut keymap = Keymap::default();
+        let files = vec![
+            ("src/main.rs".to_string(), PathBuf::from("/proj/src/main.rs")),
+            ("crates/lib.rs".to_string(), PathBuf::from("/proj/crates/lib.rs")),
+        ];
+        let mut state = Palette {
+            open: true,
+            query: "main.rs".to_string(),
+            mode: PaletteMode::Commands,
+            index: 0,
+            focus: false,
+        };
+        let items = filtered(&state, &keymap, &files, &[], &[], &[], Some((1, 500)));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].choice, PaletteChoice::Open(PathBuf::from("/proj/src/main.rs")));
+        assert_eq!(items[0].detail, "File");
+
+        // Leading '>' restricts Command Palette strictly to commands.
+        state.query = ">main.rs".to_string();
+        assert!(filtered(&state, &keymap, &files, &[], &[], &[], Some((1, 500))).is_empty());
+
+        // Remapping a shortcut updates the Command Palette display immediately.
+        keymap.assign(Command::OpenSettings, Some(0), Chord::parse("cmd+shift+K").unwrap());
+        state.query = "settings".to_string();
+        let settings_rows = filtered(&state, &keymap, &files, &[], &[], &[], Some((1, 500)));
+        assert_eq!(settings_rows[0].choice, PaletteChoice::Command(Command::OpenSettings));
+        assert_eq!(settings_rows[0].shortcut, "⇧⌘K");
+    }
+
+    #[test]
+    fn goto_line_parses_in_command_palette_and_goto_mode() {
+        assert_eq!(parse_goto_line("goto 354", false), Some(354));
+        assert_eq!(parse_goto_line("GOTO 354", false), Some(354));
+        assert_eq!(parse_goto_line("goto:354", false), Some(354));
+        assert_eq!(parse_goto_line("goto line 354", false), Some(354));
+        assert_eq!(parse_goto_line("go to 354", false), Some(354));
+        assert_eq!(parse_goto_line(":354", false), Some(354));
+        assert_eq!(parse_goto_line("line 354", false), Some(354));
+        assert_eq!(parse_goto_line("354", false), None);
+        assert_eq!(parse_goto_line("354", true), Some(354));
+        assert_eq!(parse_goto_line("goto_helper.rs", false), None);
+
+        let keymap = Keymap::default();
+        let state = Palette {
+            open: true,
+            query: "goto 354".to_string(),
+            mode: PaletteMode::Commands,
+            index: 0,
+            focus: false,
+        };
+        let items = filtered(&state, &keymap, &[], &[], &[], &[], Some((12, 600)));
+        assert_eq!(items[0].choice, PaletteChoice::GoToLine(354));
+        assert_eq!(items[0].title, "Go to Line 354");
+    }
 }

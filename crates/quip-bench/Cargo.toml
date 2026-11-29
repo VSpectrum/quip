@@ -13,4 +13,5 @@ path = "src/main.rs"
 
 [dependencies]
 quip-core = { path = "../quip-core" }
+quip-project = { path = "../quip-project" }
 quip-syntax = { path = "../quip-syntax" }

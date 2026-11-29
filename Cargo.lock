@@ -2753,13 +2753,17 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "egui",
+ "egui_system_font_provider",
  "env_logger",
  "log",
  "quip-core",
  "quip-extensions",
  "quip-lsp",
+ "quip-project",
  "quip-syntax",
  "rfd",
+ "serde",
+ "toml",
 ]
 
 [[package]]
@@ -2767,6 +2771,7 @@ name = "quip-bench"
 version = "0.1.0"
 dependencies = [
  "quip-core",
+ "quip-project",
  "quip-syntax",
 ]
 
@@ -2796,6 +2801,10 @@ dependencies = [
  "quip-core",
  "serde_json",
 ]
+
+[[package]]
+name = "quip-project"
+version = "0.1.0"
 
 [[package]]
 name = "quip-syntax"

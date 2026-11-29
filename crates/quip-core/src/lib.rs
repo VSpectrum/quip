@@ -407,6 +407,79 @@ impl Document {
         self.max_columns
     }
 
+    /// Computes cumulative visual row offsets (`len == line_count() + 1`) when word-wrapped
+    /// at `wrap_cols` monospace columns, without heap-allocating per-line strings.
+    pub fn wrapped_line_prefix(&self, wrap_cols: usize, prefix_out: &mut Vec<u32>) {
+        let wrap_cols = wrap_cols.max(1);
+        let lines = self.line_count();
+        prefix_out.clear();
+        prefix_out.reserve(lines + 1);
+        if self.max_columns <= wrap_cols {
+            for i in 0..=lines {
+                prefix_out.push(i as u32);
+            }
+            return;
+        }
+        prefix_out.push(0);
+        let mut total_rows = 0u32;
+        let mut carry = String::new();
+        for chunk in self.rope.chunks() {
+            let mut parts = chunk.split('\n');
+            if let Some(first_part) = parts.next() {
+                if let Some(second_part) = parts.next() {
+                    if carry.is_empty() {
+                        total_rows += wrap_line_fast(first_part, wrap_cols);
+                    } else {
+                        carry.push_str(first_part);
+                        total_rows += wrap_line_fast(&carry, wrap_cols);
+                        carry.clear();
+                    }
+                    prefix_out.push(total_rows);
+
+                    let mut prev = second_part;
+                    for next in parts {
+                        total_rows += wrap_line_fast(prev, wrap_cols);
+                        prefix_out.push(total_rows);
+                        prev = next;
+                    }
+                    carry.push_str(prev);
+                } else {
+                    carry.push_str(first_part);
+                }
+            }
+        }
+        total_rows += wrap_line_fast(&carry, wrap_cols);
+        prefix_out.push(total_rows);
+        while prefix_out.len() > lines + 1 {
+            prefix_out.pop();
+        }
+        while prefix_out.len() < lines + 1 {
+            prefix_out.push(total_rows);
+        }
+    }
+
+    /// Computes the wrapped visual row count for a single 0-based `line` at `wrap_cols` columns.
+    pub fn wrapped_rows_for_line(&self, line: usize, wrap_cols: usize) -> u32 {
+        if line >= self.line_count() {
+            return 1;
+        }
+        let wrap_cols = wrap_cols.max(1);
+        let slice = self.rope.line(line);
+        if let Some(s) = slice.as_str() {
+            let trimmed = s.strip_suffix('\n').unwrap_or(s);
+            return wrap_line_fast(trimmed, wrap_cols);
+        }
+        let mut state = WrapScanner::new(wrap_cols);
+        for chunk in slice.chunks() {
+            for ch in chunk.chars() {
+                if ch != '\n' && ch != '\r' {
+                    state.feed_char(ch);
+                }
+            }
+        }
+        state.finish_line()
+    }
+
     pub fn lsp_position(&self, offset: usize) -> (u32, u32) {
         let offset = offset.min(self.len_chars());
         let line = self.line_of(offset);
@@ -495,12 +568,15 @@ impl Document {
     }
 
     pub fn insert_newline_keeping_indent(&mut self) {
-        let line = self.line_of(self.caret);
+        let (start, _) = self.selection_range();
+        let line = self.line_of(start);
+        let col = self.column_of(start);
         let content = self.line(line);
-        let indent_len = content
-            .find(|c: char| !c.is_whitespace())
-            .unwrap_or(content.len());
-        let indent: String = content.chars().take(indent_len).collect();
+        let indent: String = content
+            .chars()
+            .take(col)
+            .take_while(|c| c.is_whitespace())
+            .collect();
         let mut inserted = String::from("\n");
         inserted.push_str(&indent);
         self.insert_at_caret(&inserted);
@@ -649,6 +725,15 @@ impl Document {
         let line = self.line_of(self.caret);
         let dest = self.line_start(line) + self.line_char_len(line);
         self.place(dest, extend);
+    }
+
+    /// Jumps to 1-based `line_one_based` (clamped to `[1, line_count]`) and places the caret at
+    /// the end of that line, clearing any selection.
+    pub fn goto_line_end(&mut self, line_one_based: usize) {
+        let last = self.line_count().saturating_sub(1);
+        let line = line_one_based.saturating_sub(1).min(last);
+        let dest = self.line_start(line) + self.line_char_len(line);
+        self.place(dest, false);
     }
 
     pub fn move_doc_start(&mut self, extend: bool) {
@@ -1262,5 +1347,200 @@ mod tests {
         assert!(doc.is_dirty());
         doc.mark_clean();
         assert!(!doc.is_dirty());
+    }
+
+    #[test]
+    fn goto_line_end_places_caret_at_end_and_clamps() {
+        let mut doc = Document::from_text("first\r\nsecond line\r\n\r\nfourth");
+        doc.goto_line_end(2);
+        assert_eq!(doc.caret_line_col(), (1, 11));
+        assert!(!doc.has_selection());
+
+        doc.goto_line_end(3);
+        assert_eq!(doc.caret_line_col(), (2, 0));
+
+        doc.goto_line_end(999);
+        assert_eq!(doc.caret_line_col(), (3, 6));
+
+        doc.goto_line_end(0);
+        assert_eq!(doc.caret_line_col(), (0, 5));
+    }
+
+    #[test]
+    fn wrapped_line_prefix_counts_word_and_char_wraps() {
+        let doc = Document::from_text("short\nhello world\nabcdefghijkl\n");
+        let mut prefix = Vec::new();
+        doc.wrapped_line_prefix(10, &mut prefix);
+        // line 0: "short" -> 1 row (0..1)
+        // line 1: "hello world" (11 cols, breaks before "world") -> 2 rows (1..3)
+        // line 2: "abcdefghijkl" (12 cols, single word breaks at 10) -> 2 rows (3..5)
+        // line 3: "" -> 1 row (5..6)
+        assert_eq!(prefix, vec![0, 1, 3, 5, 6]);
+        assert_eq!(doc.wrapped_rows_for_line(1, 10), 2);
+        assert_eq!(doc.wrapped_rows_for_line(2, 10), 2);
+    }
+
+    #[test]
+    fn insert_newline_moves_caret_to_new_line_and_preserves_leading_indent_up_to_caret() {
+        let mut doc = Document::from_text("");
+        doc.insert_at_caret("hello");
+        assert_eq!(doc.caret_line_col(), (0, 5));
+        doc.insert_newline_keeping_indent();
+        assert_eq!(doc.text(), "hello\n");
+        assert_eq!(doc.line_count(), 2);
+        assert_eq!(doc.caret_line_col(), (1, 0));
+
+        // Indented line preserves indentation on the new line.
+        doc.insert_at_caret("    let x = 1;");
+        assert_eq!(doc.caret_line_col(), (1, 14));
+        doc.insert_newline_keeping_indent();
+        assert_eq!(doc.text(), "hello\n    let x = 1;\n    ");
+        assert_eq!(doc.caret_line_col(), (2, 4));
+
+        // Pressing Enter at column 0 of an indented line inserts a clean newline before it.
+        let mut doc2 = Document::from_text("    indented");
+        doc2.place(0, false);
+        doc2.insert_newline_keeping_indent();
+        assert_eq!(doc2.text(), "\n    indented");
+        assert_eq!(doc2.caret_line_col(), (1, 0));
+    }
+}
+
+struct WrapScanner {
+    wrap_cols: usize,
+    rows: u32,
+    row_col: usize,
+    word_len: usize,
+    total_col: usize,
+}
+
+#[inline]
+fn wrap_line_fast(raw: &str, wrap_cols: usize) -> u32 {
+    let line = raw.strip_suffix('\r').unwrap_or(raw);
+    let bytes = line.as_bytes();
+    if bytes.is_empty() {
+        return 1;
+    }
+    if memchr_byte(b'\t', bytes) {
+        let mut state = WrapScanner::new(wrap_cols);
+        for ch in line.chars() {
+            state.feed_char(ch);
+        }
+        return state.finish_line();
+    }
+    if bytes.len() <= wrap_cols {
+        return 1;
+    }
+    if line.is_ascii() {
+        let mut rem = bytes;
+        let mut rows = 1u32;
+        while rem.len() > wrap_cols {
+            rows += 1;
+            if rem[wrap_cols] == b' ' {
+                rem = &rem[wrap_cols..];
+            } else if let Some(sp) = rem[..wrap_cols].iter().rposition(|&b| b == b' ') {
+                rem = &rem[sp + 1..];
+            } else {
+                rem = &rem[wrap_cols..];
+            }
+        }
+        return rows;
+    }
+
+    // Multi-byte UTF-8 without tabs: NEON-vectorized codepoint count fast path.
+    let total_chars: usize = bytes.iter().map(|&b| ((b & 0xC0) != 0x80) as usize).sum();
+    if total_chars <= wrap_cols {
+        return 1;
+    }
+
+    let mut rem = bytes;
+    let mut rem_chars = total_chars;
+    let mut rows = 1u32;
+    while rem_chars > wrap_cols {
+        let mut cols = 0usize;
+        let mut cut_idx = rem.len();
+        for (idx, &b) in rem.iter().enumerate() {
+            if (b & 0xC0) != 0x80 {
+                if cols == wrap_cols {
+                    cut_idx = idx;
+                    break;
+                }
+                cols += 1;
+            }
+        }
+        if cut_idx >= rem.len() {
+            break;
+        }
+        rows += 1;
+        let next_start = if rem[cut_idx] == b' ' {
+            cut_idx
+        } else if let Some(sp) = rem[..cut_idx].iter().rposition(|&b| b == b' ') {
+            sp + 1
+        } else {
+            cut_idx
+        };
+        let skipped_chars: usize = rem[..next_start]
+            .iter()
+            .map(|&b| ((b & 0xC0) != 0x80) as usize)
+            .sum();
+        rem = &rem[next_start..];
+        rem_chars = rem_chars.saturating_sub(skipped_chars);
+    }
+    rows
+}
+
+#[inline]
+fn memchr_byte(needle: u8, haystack: &[u8]) -> bool {
+    haystack.contains(&needle)
+}
+
+impl WrapScanner {
+    fn new(wrap_cols: usize) -> Self {
+        Self {
+            wrap_cols,
+            rows: 1,
+            row_col: 0,
+            word_len: 0,
+            total_col: 0,
+        }
+    }
+
+    #[inline]
+    fn feed_char(&mut self, ch: char) {
+        if ch == ' ' || ch == '\t' {
+            let step = if ch == '\t' { 4 - (self.total_col & 3) } else { 1 };
+            self.total_col += step;
+            self.word_len = 0;
+            if self.row_col + step > self.wrap_cols {
+                self.rows += 1;
+                self.row_col = step.min(self.wrap_cols);
+            } else {
+                self.row_col += step;
+            }
+        } else {
+            self.total_col += 1;
+            self.word_len += 1;
+            if self.row_col + 1 > self.wrap_cols {
+                self.rows += 1;
+                if self.word_len <= self.wrap_cols {
+                    self.row_col = self.word_len;
+                } else {
+                    self.row_col = 1;
+                    self.word_len = 1;
+                }
+            } else {
+                self.row_col += 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn finish_line(&mut self) -> u32 {
+        let out = self.rows;
+        self.rows = 1;
+        self.row_col = 0;
+        self.word_len = 0;
+        self.total_col = 0;
+        out
     }
 }

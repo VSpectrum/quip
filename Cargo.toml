@@ -5,6 +5,7 @@ members = [
     "crates/quip-syntax",
     "crates/quip-lsp",
     "crates/quip-extensions",
+    "crates/quip-project",
     "crates/quip",
     "crates/quip-bench",
 ]

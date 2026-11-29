@@ -31,6 +31,8 @@ use crate::chrome::{
 };
 use crate::editor::{self, FindHit, ViewState};
 use crate::input::{self, Command, FocusTarget};
+use crate::project::SidebarAction;
+use crate::settings::{self, Settings, SettingsPage, SettingsPanel};
 use crate::theme::{self, EditorColors};
 use crate::EDITOR_ID;
 
@@ -42,7 +44,10 @@ const WELCOME: &str = r#"fn main() {
     // for completions and diagnostics, and linters you add yourself.
     //
     // ⌘⇧P     command palette
-    // ⌘T      go to file
+    // ⌘P      go to file
+    // ⌘⇧O     open folder
+    // ⌘T      new tab
+    // ⌘,      settings & hotkeys
     // ⌘F      find
     // ⌘S      save
     // ⌃Space  complete
@@ -132,24 +137,26 @@ impl Tab {
 
 struct Project {
     root: Option<PathBuf>,
+    tree: Option<quip_project::FileTree>,
+    scroll_to_row: Option<usize>,
     files: Vec<PathBuf>,
     choices: Vec<(String, PathBuf)>,
     choices_root: Option<PathBuf>,
     choices_count: usize,
     scanned_at: f64,
-    expanded: HashSet<PathBuf>,
 }
 
 impl Default for Project {
     fn default() -> Self {
         Self {
             root: None,
+            tree: None,
+            scroll_to_row: None,
             files: Vec::new(),
             choices: Vec::new(),
             choices_root: None,
             choices_count: 0,
-            scanned_at: 0.0,
-            expanded: HashSet::new(),
+            scanned_at: -10.0,
         }
     }
 }
@@ -214,6 +221,9 @@ pub struct QuipApp {
     sidebar: bool,
     syntax_open: bool,
     palette: Palette,
+    settings: Settings,
+    settings_file: Option<PathBuf>,
+    settings_panel: SettingsPanel,
     find: FindState,
     find_query_applied: String,
     find_doc_revision: u64,
@@ -221,6 +231,7 @@ pub struct QuipApp {
     dialog: Option<Dialog>,
     note: String,
     colors: EditorColors,
+    last_system_theme: egui::Theme,
     styled: bool,
     grammar_warnings: HashSet<String>,
     load_notes: Vec<String>,
@@ -229,8 +240,22 @@ pub struct QuipApp {
 }
 
 impl QuipApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, startup_paths: Vec<PathBuf>) -> Self {
         let mut app = Self::blank();
+        if let Some(path) = settings::settings_path() {
+            let (loaded, warnings) = Settings::load(&path);
+            app.settings = loaded;
+            app.settings_file = Some(path);
+            for warning in warnings {
+                if !app.note.is_empty() {
+                    app.note.push_str(" · ");
+                }
+                app.note.push_str(&warning);
+            }
+        }
+        for path in startup_paths {
+            app.open_path(path);
+        }
         app.sync_theme(&cc.egui_ctx);
         app
     }
@@ -264,6 +289,9 @@ impl QuipApp {
             sidebar: false,
             syntax_open: false,
             palette: Palette::default(),
+            settings: Settings::default(),
+            settings_file: None,
+            settings_panel: SettingsPanel::default(),
             find: FindState::default(),
             find_query_applied: String::new(),
             find_doc_revision: u64::MAX,
@@ -271,6 +299,7 @@ impl QuipApp {
             dialog: None,
             note,
             colors: EditorColors::classic(),
+            last_system_theme: egui::Theme::Light,
             styled: false,
             grammar_warnings: HashSet::new(),
             load_notes,
@@ -282,8 +311,9 @@ impl QuipApp {
     }
 
     fn sync_theme(&mut self, ctx: &egui::Context) {
-        let colors = EditorColors::for_theme(ctx.theme());
-        if !self.styled || colors.dark != self.colors.dark {
+        self.last_system_theme = ctx.theme();
+        let colors = self.settings.resolve_colors(self.last_system_theme);
+        if !self.styled || colors != self.colors {
             theme::apply(ctx, &colors);
             self.colors = colors;
             self.styled = true;
@@ -749,24 +779,46 @@ impl QuipApp {
         if self.prompt.is_some() {
             return None;
         }
+        if self.settings_panel.open && self.settings_panel.recording.is_some() {
+            if let Some(captured) = crate::keymap::capture(ui.ctx()) {
+                if self.settings_panel.apply_capture(&mut self.settings, captured) {
+                    self.persist_settings();
+                }
+            }
+            return None;
+        }
         let target = input::focus_target(ui);
         let mut palette_open = self.palette.open;
+        let mut settings_open = self.settings_panel.open;
         let mut find_open = self.find.open;
         let dismissed = if let Some(tab) = self.tabs.get_mut(self.active) {
-            input::dismiss_layers(ui, Some(&mut tab.view), &mut palette_open, &mut find_open)
+            input::dismiss_layers(
+                ui,
+                Some(&mut tab.view),
+                &mut palette_open,
+                &mut settings_open,
+                &mut find_open,
+            )
         } else {
-            input::dismiss_layers(ui, None, &mut palette_open, &mut find_open)
+            input::dismiss_layers(ui, None, &mut palette_open, &mut settings_open, &mut find_open)
         };
+        let was_settings_open = self.settings_panel.open;
         self.palette.open = palette_open;
+        if was_settings_open && !settings_open {
+            self.settings_panel.close();
+        }
         self.find.open = find_open;
         if dismissed {
-            if !self.palette.open {
+            if !self.palette.open && !self.settings_panel.open {
                 ui.memory_mut(|memory| memory.request_focus(Id::unique(EDITOR_ID)));
             }
             return None;
         }
-        if let Some(command) = input::shortcut(ui) {
+        if let Some(command) = crate::keymap::dispatch(ui.ctx(), &self.settings.keymap) {
             return Some(command);
+        }
+        if self.palette.open || self.settings_panel.open {
+            return None;
         }
         match target {
             FocusTarget::Editor => {
@@ -780,7 +832,7 @@ impl QuipApp {
                 }
                 None
             }
-            FocusTarget::Palette | FocusTarget::Find | FocusTarget::Other => None,
+            FocusTarget::Palette | FocusTarget::Find | FocusTarget::Settings | FocusTarget::Other => None,
         }
     }
 
@@ -804,23 +856,97 @@ impl QuipApp {
             }
             Command::OpenFile => self.dialog = Some(Dialog::OpenFile),
             Command::OpenFolder => self.dialog = Some(Dialog::OpenFolder),
-            Command::NewFile => self.new_file(),
+            Command::CloseFolder => self.close_folder(),
+            Command::NewTab => self.new_tab(),
             Command::CloseTab => {
                 if !self.tabs.is_empty() {
                     self.request_close(self.active);
                 }
             }
-            Command::ToggleSidebar => self.sidebar = !self.sidebar,
+            Command::NextTab => self.step_tab(true),
+            Command::PrevTab => self.step_tab(false),
+            Command::ToggleSidebar => {
+                self.sidebar = !self.sidebar;
+                if self.sidebar && self.settings.reveal_active_file {
+                    self.reveal_active_in_tree(false);
+                }
+            }
+            Command::RevealInTree => self.reveal_active_in_tree(true),
+            Command::RefreshTree => self.refresh_workspace(now),
+            Command::CollapseTree => {
+                if let Some(tree) = &mut self.project.tree {
+                    tree.collapse_all();
+                }
+            }
             Command::ToggleSyntax => self.syntax_open = !self.syntax_open,
+            Command::ToggleWordWrap => {
+                self.settings.word_wrap = !self.settings.word_wrap;
+                self.note = if self.settings.word_wrap {
+                    "Word wrap: on".to_string()
+                } else {
+                    "Word wrap: off".to_string()
+                };
+                self.persist_settings();
+            }
+            Command::ToggleLineSeparators => {
+                self.settings.line_separators = !self.settings.line_separators;
+                self.note = if self.settings.line_separators {
+                    "Notebook line separators: on".to_string()
+                } else {
+                    "Notebook line separators: off".to_string()
+                };
+                self.persist_settings();
+            }
+            Command::SelectColorProfile => {
+                self.settings_panel.close();
+                self.open_palette(PaletteMode::ColorProfiles, now);
+            }
+            Command::ToggleDayNight => {
+                let label = self.settings.toggle_day_night(self.last_system_theme);
+                self.note = format!("Color profile: {label}");
+                self.persist_settings();
+            }
+            Command::OpenAppearance => {
+                self.palette.open = false;
+                self.settings_panel.show_page(SettingsPage::Appearance);
+            }
             Command::Find => self.open_find(),
             Command::FindNext => self.find_jump(true),
             Command::FindPrev => self.find_jump(false),
-            Command::GoToFile => self.open_palette(PaletteMode::Files, now),
-            Command::CommandPalette => self.open_palette(PaletteMode::Commands, now),
-            Command::ShowFeatures => self.open_palette(PaletteMode::Features, now),
+            Command::GoToFile => {
+                self.settings_panel.close();
+                self.open_palette(PaletteMode::Files, now);
+            }
+            Command::GoToLine => {
+                self.settings_panel.close();
+                self.open_palette(PaletteMode::GoToLine, now);
+            }
+            Command::CommandPalette => {
+                self.settings_panel.close();
+                self.open_palette(PaletteMode::Commands, now);
+            }
+            Command::OpenSettings => {
+                self.palette.open = false;
+                if self.settings_panel.open && self.settings_panel.page == SettingsPage::General {
+                    self.settings_panel.close();
+                } else {
+                    self.settings_panel.show_page(SettingsPage::General);
+                }
+            }
+            Command::KeyboardShortcuts => {
+                self.palette.open = false;
+                self.settings_panel.show_page(SettingsPage::Shortcuts);
+            }
+            Command::ShowFeatures => {
+                self.settings_panel.close();
+                self.open_palette(PaletteMode::Features, now);
+            }
             Command::ReloadFeatures => self.reload_features(),
             Command::RestartLanguageServer => self.restart_lsp(),
-            Command::SelectPython => self.open_python_palette(now),
+            Command::SelectPython => {
+                self.settings_panel.close();
+                self.open_python_palette(now);
+            }
             Command::PickPython => self.dialog = Some(Dialog::PickPython),
         }
     }
@@ -897,15 +1023,96 @@ impl QuipApp {
         self.tabs.get(self.active).map(|tab| tab.doc.revision()).unwrap_or(u64::MAX)
     }
 
-    fn new_file(&mut self) {
+    fn new_tab(&mut self) {
         let title = self.fresh_title();
         let tab = Tab::blank(self.alloc_id(), Document::default(), title);
-        if self.tabs.len() == 1 && self.tabs[0].welcome && !self.tabs[0].doc.is_dirty() {
-            self.tabs[0] = tab;
-            self.active = 0;
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+    }
+
+    fn step_tab(&mut self, forward: bool) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        let next = if forward {
+            (self.active + 1) % self.tabs.len()
+        } else if self.active == 0 {
+            self.tabs.len() - 1
         } else {
-            self.tabs.push(tab);
-            self.active = self.tabs.len() - 1;
+            self.active - 1
+        };
+        self.select_tab(next);
+    }
+
+    fn select_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.active = index;
+        if self.sidebar && self.settings.reveal_active_file {
+            self.reveal_active_in_tree(false);
+        }
+    }
+
+    fn persist_settings(&mut self) {
+        let Some(path) = self.settings_file.clone() else {
+            return;
+        };
+        if let Err(err) = self.settings.save(&path) {
+            self.note = err;
+        }
+    }
+
+    fn open_folder(&mut self, root: PathBuf) {
+        let root = normalize_path(root);
+        self.project.root = Some(root.clone());
+        self.project.tree = Some(quip_project::FileTree::new(root, self.settings.show_hidden_files));
+        self.project.scroll_to_row = None;
+        self.project.files.clear();
+        self.project.choices.clear();
+        self.project.choices_root = None;
+        self.project.choices_count = 0;
+        self.project.scanned_at = -10.0;
+        if self.settings.tree_on_open_folder {
+            self.sidebar = true;
+        }
+        if self.sidebar && self.settings.reveal_active_file {
+            self.reveal_active_in_tree(false);
+        }
+    }
+
+    fn close_folder(&mut self) {
+        self.project = Project::default();
+        self.sidebar = false;
+    }
+
+    fn refresh_workspace(&mut self, now: f64) {
+        if let Some(tree) = &mut self.project.tree {
+            tree.refresh();
+        }
+        self.refresh_files(now, true);
+    }
+
+    fn reveal_active_in_tree(&mut self, explicit: bool) {
+        let Some(path) = self.tabs.get(self.active).and_then(|tab| tab.path.clone()) else {
+            if explicit {
+                self.note = "Save this file first to reveal it in the file tree".to_string();
+            }
+            return;
+        };
+        let Some(tree) = &mut self.project.tree else {
+            if explicit {
+                self.note = "Open a folder to reveal files in the file tree".to_string();
+            }
+            return;
+        };
+        if let Some(row) = tree.reveal(&path) {
+            if explicit {
+                self.sidebar = true;
+            }
+            self.project.scroll_to_row = Some(row);
+        } else if explicit {
+            self.note = "Active file is outside the open folder".to_string();
         }
     }
 
@@ -1008,6 +1215,14 @@ impl QuipApp {
         self.note = format!("Saved {name}");
         if rebind {
             self.bind_language(index);
+            if let (Some(tree), Some(parent)) = (&mut self.project.tree, path.parent()) {
+                tree.refresh_dir(parent);
+            }
+            self.project.scanned_at = -10.0;
+            self.project.choices.clear();
+            if self.sidebar && self.settings.reveal_active_file && index == self.active {
+                self.reveal_active_in_tree(false);
+            }
         }
         self.start_linter(index);
         true
@@ -1066,11 +1281,9 @@ impl QuipApp {
     }
 
     fn open_path(&mut self, path: PathBuf) {
+        let path = normalize_path(path);
         if path.is_dir() {
-            self.project.root = Some(path.clone());
-            self.project.expanded.insert(path);
-            self.project.scanned_at = 0.0;
-            self.sidebar = true;
+            self.open_folder(path);
             return;
         }
         if let Some(index) = self
@@ -1078,7 +1291,7 @@ impl QuipApp {
             .iter()
             .position(|tab| tab.path.as_ref().is_some_and(|open| paths_equal(open, &path)))
         {
-            self.active = index;
+            self.select_tab(index);
             return;
         }
         let bytes = match fs::read(&path) {
@@ -1111,6 +1324,9 @@ impl QuipApp {
             self.active = self.tabs.len() - 1;
         }
         self.bind_language(self.active);
+        if self.sidebar && self.settings.reveal_active_file {
+            self.reveal_active_in_tree(false);
+        }
         self.note.clear();
     }
 
@@ -1161,10 +1377,10 @@ impl QuipApp {
             self.project.choices_count = 0;
             return;
         };
-        if !force && now - self.project.scanned_at < 2.0 && !self.project.files.is_empty() {
+        if !force && now - self.project.scanned_at < 2.0 {
             return;
         }
-        self.project.files = crate::project::list_files(&root, 4_000);
+        self.project.files = quip_project::list_files(&root, 4_000, self.settings.show_hidden_files);
         self.project.choices.clear();
         self.project.choices_root = None;
         self.project.choices_count = 0;
@@ -1283,7 +1499,6 @@ impl QuipApp {
                 }
                 if let Some(path) = picker.pick_folder() {
                     self.open_path(path);
-                    self.project.scanned_at = 0.0;
                 }
             }
             Dialog::PickPython => {
@@ -1303,13 +1518,8 @@ impl QuipApp {
                 let suggested = self
                     .tabs
                     .get(index)
-                    .map(|tab| {
-                        if tab.title_hint.is_empty() {
-                            "Untitled".to_string()
-                        } else {
-                            tab.title_hint.clone()
-                        }
-                    })
+                    .map(Tab::name)
+                    .filter(|name| !name.is_empty())
                     .unwrap_or_else(|| "Untitled".to_string());
                 let mut picker = rfd::FileDialog::new().set_file_name(suggested);
                 if let Some(dir) = self.dialog_dir() {
@@ -1332,11 +1542,76 @@ impl QuipApp {
             .or_else(|| self.project.root.clone())
     }
 
+    fn goto_line(&mut self, line_one_based: usize, now: f64) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        tab.doc.goto_line_end(line_one_based);
+        tab.view.ensure_caret = true;
+        tab.view.solid_caret_until = now + 0.6;
+        tab.view.completion_open = false;
+    }
+
+    fn color_profile_rows(&self) -> Vec<InterpreterRow> {
+        let mut rows = Vec::new();
+        for &preset in theme::BUILTIN_PROFILES {
+            let active = theme::BuiltinProfile::from_id(&self.settings.color_profile) == Some(preset);
+            let label = if active {
+                format!("{}  ·  in use", preset.label())
+            } else {
+                preset.label().to_string()
+            };
+            rows.push(InterpreterRow {
+                label,
+                detail: preset.category().to_string(),
+                choice: PaletteChoice::ColorProfile(preset.id().to_string()),
+            });
+        }
+        for saved in &self.settings.custom_profiles {
+            let active = self
+                .settings
+                .color_profile
+                .trim()
+                .eq_ignore_ascii_case(&saved.name);
+            let label = if active {
+                format!("{}  ·  in use", saved.name)
+            } else {
+                saved.name.clone()
+            };
+            let detail = if saved.dark {
+                "Saved · Night".to_string()
+            } else {
+                "Saved · Day".to_string()
+            };
+            rows.push(InterpreterRow {
+                label,
+                detail,
+                choice: PaletteChoice::ColorProfile(saved.name.clone()),
+            });
+        }
+        rows.push(InterpreterRow {
+            label: "Customize Color Profiles in Settings…".to_string(),
+            detail: String::new(),
+            choice: PaletteChoice::Command(Command::OpenAppearance),
+        });
+        rows
+    }
+
     fn apply_palette(&mut self, choice: PaletteChoice, now: f64) {
         match choice {
             PaletteChoice::Open(path) => {
                 self.palette.open = false;
                 self.open_path(path);
+            }
+            PaletteChoice::GoToLine(line) => {
+                self.palette.open = false;
+                self.goto_line(line, now);
+            }
+            PaletteChoice::ColorProfile(id) => {
+                self.palette.open = false;
+                self.settings.select_profile(id, self.last_system_theme);
+                self.note = format!("Color profile: {}", self.settings.active_profile_label());
+                self.persist_settings();
             }
             PaletteChoice::Python(path) => {
                 self.palette.open = false;
@@ -1344,6 +1619,8 @@ impl QuipApp {
             }
             PaletteChoice::Command(command) => match command {
                 Command::GoToFile => self.open_palette(PaletteMode::Files, now),
+                Command::GoToLine => self.open_palette(PaletteMode::GoToLine, now),
+                Command::SelectColorProfile => self.open_palette(PaletteMode::ColorProfiles, now),
                 Command::ShowFeatures => {
                     if self.palette.mode != PaletteMode::Features {
                         self.open_palette(PaletteMode::Features, now);
@@ -1403,6 +1680,18 @@ fn tab_key(tab: &Tab) -> Option<ServerKey> {
 
 fn version_of(revision: u64) -> i32 {
     i32::try_from(revision).unwrap_or(i32::MAX)
+}
+
+fn normalize_path(path: PathBuf) -> PathBuf {
+    if path.is_relative() {
+        if let Ok(canonical) = path.canonicalize() {
+            return canonical;
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            return cwd.join(path);
+        }
+    }
+    path
 }
 
 fn paths_equal(left: &Path, right: &Path) -> bool {
@@ -1529,8 +1818,13 @@ impl QuipApp {
                     chrome::status(ui, "Quip", None, "", "", "", None, &note, &colors);
                 }
             });
-        if matches!(status_action, chrome::StatusAction::SelectInterpreter) {
-            self.open_python_palette(now);
+        match status_action {
+            chrome::StatusAction::SelectInterpreter => self.open_python_palette(now),
+            chrome::StatusAction::GoToLine => {
+                self.settings_panel.close();
+                self.open_palette(PaletteMode::GoToLine, now);
+            }
+            chrome::StatusAction::None => {}
         }
 
         if self.syntax_open {
@@ -1550,41 +1844,49 @@ impl QuipApp {
                 });
         }
 
+        let new_tab_hint = self.settings.keymap.label(Command::NewTab);
         Panel::top("tabs")
             .exact_size(34.0)
             .frame(panel_frame(colors.chrome, colors.border))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                tab_action = chrome::tabs(ui, &views, &colors);
+                tab_action = chrome::tabs(ui, &views, &new_tab_hint, &colors);
             });
 
-        let mut pending_open = None;
+        let mut sidebar_action = SidebarAction::None;
         if self.sidebar {
-            if let Some(root) = self.project.root.clone() {
-                let active_path = self.tabs.get(self.active).and_then(|tab| tab.path.clone());
-                egui::Panel::left("files")
-                    .resizable(true)
-                    .default_size(220.0)
-                    .size_range(160.0..=420.0)
-                    .frame(panel_frame(colors.chrome, colors.border))
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                            if let Some(path) = crate::project::show_tree(
-                                ui,
-                                &root,
-                                &mut self.project.expanded,
-                                active_path.as_deref(),
-                                &colors,
-                            ) {
-                                pending_open = Some(path);
-                            }
-                        });
-                    });
-            }
+            let active_path = self.tabs.get(self.active).and_then(|tab| tab.path.clone());
+            let open_folder_hint = self.settings.keymap.label(Command::OpenFolder);
+            let scroll_to_row = self.project.scroll_to_row.take();
+            egui::Panel::left("files")
+                .resizable(true)
+                .default_size(220.0)
+                .size_range(160.0..=420.0)
+                .frame(panel_frame(colors.chrome, colors.border))
+                .show(ui, |ui| {
+                    if let Some(tree) = &mut self.project.tree {
+                        sidebar_action = crate::project::show_tree(
+                            ui,
+                            tree,
+                            active_path.as_deref(),
+                            scroll_to_row,
+                            &colors,
+                        );
+                    } else {
+                        sidebar_action = crate::project::show_empty(ui, &open_folder_hint, &colors);
+                    }
+                });
         }
-        if let Some(path) = pending_open {
-            self.open_path(path);
-            ui.memory_mut(|memory| memory.request_focus(Id::unique(EDITOR_ID)));
+        match sidebar_action {
+            SidebarAction::None => {}
+            SidebarAction::OpenFile(path) => {
+                self.open_path(path);
+                ui.memory_mut(|memory| memory.request_focus(Id::unique(EDITOR_ID)));
+            }
+            SidebarAction::OpenFolderDialog => self.dialog = Some(Dialog::OpenFolder),
+            SidebarAction::CloseFolder => self.close_folder(),
+            SidebarAction::RevealActive => self.reveal_active_in_tree(true),
+            SidebarAction::Refresh => self.refresh_files(now, true),
         }
 
         let query_before = self.find.query.clone();
@@ -1612,12 +1914,17 @@ impl QuipApp {
         } else {
             Vec::new()
         };
-        let mut close_palette = false;
+        let editor_options = editor::EditorOptions {
+            word_wrap: self.settings.word_wrap,
+            line_separators: self.settings.line_separators,
+            separator_color: self.settings.effective_separator_color(&colors),
+        };
+        let mut close_overlays = false;
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(colors.editor_bg))
             .show(ui, |ui| {
                 if self.tabs.is_empty() {
-                    chrome::empty_state(ui, &colors);
+                    chrome::empty_state(ui, &self.settings.keymap, &colors);
                     return;
                 }
                 let index = self.active;
@@ -1630,25 +1937,36 @@ impl QuipApp {
                     &tab.highlights,
                     &tab.diagnostics,
                     &hits,
+                    editor_options,
                     &colors,
                 );
-                close_palette = output.clicked;
+                close_overlays = output.clicked;
             });
-        if close_palette {
+        if close_overlays {
             self.palette.open = false;
+            if self.settings_panel.recording.is_none() {
+                self.settings_panel.close();
+            }
         }
 
         match tab_action {
             chrome::TabAction::Select(index) => {
-                self.active = index;
+                self.select_tab(index);
                 ui.memory_mut(|memory| memory.request_focus(Id::unique(EDITOR_ID)));
             }
             chrome::TabAction::Close(index) => self.request_close(index),
+            chrome::TabAction::New => {
+                self.new_tab();
+                ui.memory_mut(|memory| memory.request_focus(Id::unique(EDITOR_ID)));
+            }
             chrome::TabAction::None => {}
         }
 
         if self.palette.open {
-            if self.palette.mode == PaletteMode::Files {
+            let wants_files = self.palette.mode == PaletteMode::Files
+                || (self.palette.mode == PaletteMode::Commands && !self.palette.query.trim().is_empty());
+            if wants_files {
+                self.refresh_files(now, false);
                 self.ensure_file_choices();
             }
             let feature_rows = if self.palette.mode == PaletteMode::Features {
@@ -1661,17 +1979,55 @@ impl QuipApp {
             } else {
                 Vec::new()
             };
+            let profile_rows = if self.palette.mode == PaletteMode::ColorProfiles {
+                self.color_profile_rows()
+            } else {
+                Vec::new()
+            };
+            let doc_lines = self.tabs.get(self.active).map(|tab| {
+                let (line, _) = tab.doc.caret_line_col();
+                (line + 1, tab.doc.line_count())
+            });
             let choice = chrome::palette(
                 ui,
                 &mut self.palette,
-                chrome::command_rows(),
+                &self.settings.keymap,
                 &self.project.choices,
                 &feature_rows,
                 &interpreter_rows,
+                &profile_rows,
+                doc_lines,
                 &colors,
             );
             if let Some(choice) = choice {
                 self.apply_palette(choice, now);
+                self.sync_theme(ui.ctx());
+                if !self.palette.open && !self.settings_panel.open && !self.find.open {
+                    ui.memory_mut(|memory| memory.request_focus(Id::unique(EDITOR_ID)));
+                }
+            }
+        }
+
+        if self.settings_panel.open {
+            let prev_hidden = self.settings.show_hidden_files;
+            let changed = settings::show(
+                ui,
+                &mut self.settings_panel,
+                &mut self.settings,
+                self.settings_file.as_deref(),
+                &colors,
+            );
+            if changed {
+                if self.settings.show_hidden_files != prev_hidden {
+                    if let Some(tree) = &mut self.project.tree {
+                        tree.set_show_hidden(self.settings.show_hidden_files);
+                    }
+                    self.project.scanned_at = -10.0;
+                    self.project.files.clear();
+                    self.project.choices.clear();
+                }
+                self.sync_theme(ui.ctx());
+                self.persist_settings();
             }
         }
 
@@ -1682,17 +2038,29 @@ impl QuipApp {
             }
         }
 
+        let folder_suffix = self
+            .project
+            .tree
+            .as_ref()
+            .map(|tree| format!(" — {}", tree.root_name()))
+            .unwrap_or_default();
         let title = self
             .tabs
             .get(self.active)
             .map(|tab| {
                 if tab.doc.is_dirty() {
-                    format!("● {} — Quip", tab.name())
+                    format!("● {}{folder_suffix} — Quip", tab.name())
                 } else {
-                    format!("{} — Quip", tab.name())
+                    format!("{}{folder_suffix} — Quip", tab.name())
                 }
             })
-            .unwrap_or_else(|| "Quip".to_string());
+            .unwrap_or_else(|| {
+                if folder_suffix.is_empty() {
+                    "Quip".to_string()
+                } else {
+                    format!("{} — Quip", folder_suffix.trim_start_matches(" — "))
+                }
+            });
         if title != self.last_title {
             self.last_title = title.clone();
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(title));
@@ -1932,6 +2300,698 @@ mod tests {
         assert!(
             palette_cpu < MAX_UI_CPU_PCT,
             "UI file palette frame regression: {palette_us} us ({palette_cpu:.2}% CPU >= {MAX_UI_CPU_PCT:.2}%)"
+        );
+    }
+
+    fn mac_mods(command: bool, alt: bool, shift: bool) -> egui::Modifiers {
+        egui::Modifiers {
+            alt,
+            ctrl: false,
+            shift,
+            mac_cmd: command,
+            command,
+        }
+    }
+
+    fn key_input_at(
+        time: f64,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+        typed_text: Option<&str>,
+    ) -> egui::RawInput {
+        let mut events = vec![egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }];
+        if let Some(text) = typed_text {
+            events.push(egui::Event::Text(text.to_string()));
+        }
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1080.0, 720.0),
+            )),
+            time: Some(time),
+            events,
+            focused: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn opening_directory_shows_file_tree_while_single_file_stays_minimal() {
+        let root = std::env::temp_dir().join(format!("quip-app-dir-test-{}", std::process::id()));
+        quip_project::make_fixture(&root, 40).expect("fixture");
+        let single_file = root.join("README.md");
+        let nested_file = root.join("pkg_000/mod_001/file_00025.rs");
+
+        let ctx = egui::Context::default();
+        let mut app = QuipApp::blank();
+
+        // Opening a single file keeps the minimalistic editor view (sidebar hidden).
+        app.open_path(single_file.clone());
+        assert!(!app.sidebar, "opening a single file must keep the file tree hidden");
+        assert_eq!(app.tabs[app.active].path.as_deref(), Some(single_file.as_path()));
+
+        // Opening a directory enables the file tree sidebar automatically.
+        app.open_path(root.clone());
+        assert!(app.sidebar, "opening a folder should display the file tree");
+        assert_eq!(app.project.root.as_deref(), Some(root.as_path()));
+
+        // Expanding and collapsing directories works cleanly.
+        let pkg = root.join("pkg_000");
+        app.project.tree.as_mut().unwrap().toggle(&pkg);
+        assert!(app.project.tree.as_ref().unwrap().is_expanded(&pkg));
+        app.project.tree.as_mut().unwrap().toggle(&pkg);
+        assert!(!app.project.tree.as_ref().unwrap().is_expanded(&pkg));
+
+        // Command Palette (⌘⇧P) can open files directly from the open file tree context.
+        let _ = ctx.run_ui(
+            key_input_at(1.0, egui::Key::P, mac_mods(true, false, true), None),
+            |ui| app.step(ui),
+        );
+        assert!(app.palette.open && app.palette.mode == PaletteMode::Commands);
+        app.palette.query = "file_00025.rs".to_string();
+        let _ = ctx.run_ui(raw_input_at(1.1, Vec::new()), |ui| app.step(ui));
+        assert!(
+            app.project.choices.iter().any(|(_, p)| p == &nested_file),
+            "command palette should populate choices from the open file tree"
+        );
+        app.apply_palette(PaletteChoice::Open(nested_file.clone()), 1.2);
+        assert_eq!(app.tabs[app.active].path.as_deref(), Some(nested_file.as_path()));
+        // Revealing the newly opened nested file expands its ancestor folders automatically.
+        assert!(
+            app.project
+                .tree
+                .as_ref()
+                .unwrap()
+                .is_expanded(&root.join("pkg_000/mod_001"))
+        );
+
+        // ⌘B hides the file tree when the user wants the minimal view back.
+        let _ = ctx.run_ui(
+            key_input_at(1.5, egui::Key::B, mac_mods(true, false, false), None),
+            |ui| app.step(ui),
+        );
+        assert!(!app.sidebar);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn new_tab_tab_switching_settings_and_hotkey_remapping_work_end_to_end() {
+        let ctx = egui::Context::default();
+        let mut app = QuipApp::blank();
+        let _ = ctx.run_ui(raw_input_at(0.0, Vec::new()), |ui| app.step(ui));
+        assert_eq!(app.tabs.len(), 1); // Welcome tab
+
+        // ⌘T opens a new blank tab with no assumed file extension (.txt, etc.).
+        let _ = ctx.run_ui(
+            key_input_at(1.0, egui::Key::T, mac_mods(true, false, false), None),
+            |ui| app.step(ui),
+        );
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active, 1);
+        assert_eq!(app.tabs[1].name(), "Untitled");
+        assert!(app.tabs[1].path.is_none());
+        assert_eq!(app.tabs[1].language_id, "plaintext");
+        assert_eq!(app.tabs[1].doc.text(), "");
+        assert!(!app.tabs[1].name().contains('.'));
+
+        // Another ⌘T opens "Untitled 2".
+        let _ = ctx.run_ui(
+            key_input_at(1.2, egui::Key::T, mac_mods(true, false, false), None),
+            |ui| app.step(ui),
+        );
+        assert_eq!(app.tabs.len(), 3);
+        assert_eq!(app.active, 2);
+        assert_eq!(app.tabs[2].name(), "Untitled 2");
+
+        // ⌥A switches to the tab on the left and swallows macOS Option-key text ("å").
+        let _ = ctx.run_ui(
+            key_input_at(1.4, egui::Key::A, mac_mods(false, true, false), Some("å")),
+            |ui| app.step(ui),
+        );
+        assert_eq!(app.active, 1);
+        assert_eq!(app.tabs[1].doc.text(), "");
+        assert_eq!(app.tabs[2].doc.text(), "");
+
+        // ⌥D switches to the tab on the right and swallows macOS Option-key text ("∂").
+        let _ = ctx.run_ui(
+            key_input_at(1.6, egui::Key::D, mac_mods(false, true, false), Some("∂")),
+            |ui| app.step(ui),
+        );
+        assert_eq!(app.active, 2);
+        assert_eq!(app.tabs[2].doc.text(), "");
+
+        // ⌥⌘→ wraps around to tab 0, and ⌥⌘← wraps back to tab 2.
+        let _ = ctx.run_ui(
+            key_input_at(1.8, egui::Key::ArrowRight, mac_mods(true, true, false), None),
+            |ui| app.step(ui),
+        );
+        assert_eq!(app.active, 0);
+        let _ = ctx.run_ui(
+            key_input_at(2.0, egui::Key::ArrowLeft, mac_mods(true, true, false), None),
+            |ui| app.step(ui),
+        );
+        assert_eq!(app.active, 2);
+
+        // ⌘, opens the Settings panel.
+        let _ = ctx.run_ui(
+            key_input_at(2.2, egui::Key::Comma, mac_mods(true, false, false), None),
+            |ui| app.step(ui),
+        );
+        assert!(app.settings_panel.open);
+        assert_eq!(app.settings_panel.page, SettingsPage::General);
+
+        // Switch to Keyboard Shortcuts submenu and record ⌥← for Previous Tab.
+        app.apply(Some(Command::KeyboardShortcuts), 2.3);
+        assert_eq!(app.settings_panel.page, SettingsPage::Shortcuts);
+        app.settings_panel.recording = Some((Command::PrevTab, None));
+        let _ = ctx.run_ui(
+            key_input_at(2.4, egui::Key::ArrowLeft, mac_mods(false, true, false), None),
+            |ui| app.step(ui),
+        );
+        assert!(app.settings_panel.recording.is_none());
+
+        // Esc closes the Settings panel.
+        let _ = ctx.run_ui(
+            key_input_at(2.5, egui::Key::Escape, egui::Modifiers::NONE, None),
+            |ui| app.step(ui),
+        );
+        assert!(!app.settings_panel.open);
+
+        // Newly bound ⌥← now switches to the tab on the left!
+        let _ = ctx.run_ui(
+            key_input_at(2.6, egui::Key::ArrowLeft, mac_mods(false, true, false), None),
+            |ui| app.step(ui),
+        );
+        assert_eq!(app.active, 1);
+    }
+
+    #[test]
+    fn idle_ui_with_file_tree_and_settings_schedules_no_repaints_or_disk_reads() {
+        let root = std::env::temp_dir().join(format!("quip-idle-tree-test-{}", std::process::id()));
+        quip_project::make_fixture(&root, 200).expect("fixture");
+
+        let ctx = egui::Context::default();
+        let mut app = QuipApp::blank();
+        let source = generate_source("rust", 128_000);
+        configure_tab(&mut app, "rust", &source);
+        app.open_path(root.clone());
+        app.project.tree.as_mut().unwrap().expand_all(50);
+
+        let _ = ctx.run_ui(raw_input_at(0.0, Vec::new()), |ui| app.step(ui));
+        let _ = ctx.run_ui(raw_input_at(10.0, Vec::new()), |ui| app.step(ui));
+        let reads_before = app.project.tree.as_ref().unwrap().disk_reads();
+        let out = ctx.run_ui(raw_input_at(10.5, Vec::new()), |ui| app.step(ui));
+        let reads_after = app.project.tree.as_ref().unwrap().disk_reads();
+        assert_eq!(reads_before, reads_after, "steady UI frame must not perform disk reads");
+
+        let repaint_delay = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(Duration::MAX);
+        assert!(
+            repaint_delay > Duration::from_secs(60),
+            "Idle UI with open file tree scheduled a repaint after {:?}",
+            repaint_delay
+        );
+
+        // Open Settings -> Keyboard Shortcuts, let Area + ScrollArea settle (2 frames), then assert zero idle repaints.
+        app.settings_panel.show_page(SettingsPage::Shortcuts);
+        let _ = ctx.run_ui(raw_input_at(20.0, Vec::new()), |ui| app.step(ui));
+        let _ = ctx.run_ui(raw_input_at(20.3, Vec::new()), |ui| app.step(ui));
+        let out_settings = ctx.run_ui(raw_input_at(20.6, Vec::new()), |ui| app.step(ui));
+        let settings_delay = out_settings
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(Duration::MAX);
+        assert!(
+            settings_delay > Duration::from_secs(60),
+            "Idle UI with Settings panel open scheduled a repaint after {:?}",
+            settings_delay
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn ui_sidebar_settings_and_tab_switching_stay_under_one_percent_cpu() {
+        let root = std::env::temp_dir().join(format!("quip-perf-tree-test-{}", std::process::id()));
+        quip_project::make_fixture(&root, 400).expect("fixture");
+
+        let ctx = egui::Context::default();
+        let mut app = QuipApp::blank();
+        let rust_src = generate_source("rust", 256_000);
+        let py_src = generate_source("python", 256_000);
+        configure_tab(&mut app, "rust", &rust_src);
+        let mut second = Tab::blank(2, Document::from_text(&py_src), "second.py");
+        second.language_id = "python".to_string();
+        second.language_name = "Python".to_string();
+        second.grammar_id = Some("python".to_string());
+        second.feature_id = Some("python".to_string());
+        app.tabs.push(second);
+
+        app.open_path(root.clone());
+        app.project.tree.as_mut().unwrap().expand_all(500);
+
+        // Warm up fonts, tree cache, and highlights for both tabs.
+        let _ = ctx.run_ui(raw_input_at(0.0, Vec::new()), |ui| app.step(ui));
+        app.active = 1;
+        let _ = ctx.run_ui(raw_input_at(0.5, Vec::new()), |ui| app.step(ui));
+        app.active = 0;
+        let _ = ctx.run_ui(raw_input_at(1.0, Vec::new()), |ui| app.step(ui));
+
+        // 1. Typing in a 256 KB Rust buffer while a 2,000-file expanded tree sidebar is visible.
+        let mut tree_typing = Vec::with_capacity(9);
+        for i in 0..9 {
+            let input = raw_input_at(10.0 + i as f64 * 0.125, vec![egui::Event::Text("x".to_string())]);
+            let started = Instant::now();
+            let _ = ctx.run_ui(input, |ui| app.step(ui));
+            tree_typing.push(started.elapsed().as_micros());
+        }
+        let tree_us = median(&mut tree_typing);
+        let tree_cpu = tree_us as f64 * 8.0 / 10_000.0;
+        assert!(
+            tree_cpu < MAX_UI_CPU_PCT,
+            "UI sidebar+typing regression: {tree_us} us ({tree_cpu:.2}% CPU >= {MAX_UI_CPU_PCT:.2}%)"
+        );
+
+        // 2. Switching tabs via ⌥D across 256 KB buffers with sidebar open.
+        let mut switch_frames = Vec::with_capacity(9);
+        for i in 0..9 {
+            let input = key_input_at(20.0 + i as f64 * 0.125, egui::Key::D, mac_mods(false, true, false), Some("∂"));
+            let started = Instant::now();
+            let _ = ctx.run_ui(input, |ui| app.step(ui));
+            switch_frames.push(started.elapsed().as_micros());
+        }
+        let switch_us = median(&mut switch_frames);
+        let switch_cpu = switch_us as f64 * 8.0 / 10_000.0;
+        assert!(
+            switch_cpu < MAX_UI_CPU_PCT,
+            "UI tab switch regression: {switch_us} us ({switch_cpu:.2}% CPU >= {MAX_UI_CPU_PCT:.2}%)"
+        );
+
+        // 3. Command Palette (⌘⇧P) searching files from the open 2,000-file workspace context.
+        app.palette.open = true;
+        app.palette.mode = PaletteMode::Commands;
+        app.palette.query = "file_0199".to_string();
+        let _ = ctx.run_ui(raw_input_at(29.0, Vec::new()), |ui| app.step(ui));
+        let mut cmd_file_frames = Vec::with_capacity(7);
+        for i in 0..7 {
+            let input = raw_input_at(30.0 + i as f64 * 0.1, Vec::new());
+            let started = Instant::now();
+            let _ = ctx.run_ui(input, |ui| app.step(ui));
+            cmd_file_frames.push(started.elapsed().as_micros());
+        }
+        let cmd_file_us = median(&mut cmd_file_frames);
+        let cmd_file_cpu = cmd_file_us as f64 * 8.0 / 10_000.0;
+        assert!(
+            cmd_file_cpu < MAX_UI_CPU_PCT,
+            "UI command palette file-context regression: {cmd_file_us} us ({cmd_file_cpu:.2}% CPU >= {MAX_UI_CPU_PCT:.2}%)"
+        );
+        app.palette.open = false;
+
+        // 4. Settings panel (⌘,) Keyboard Shortcuts submenu frame budget.
+        app.settings_panel.show_page(SettingsPage::Shortcuts);
+        let _ = ctx.run_ui(raw_input_at(39.0, Vec::new()), |ui| app.step(ui));
+        let mut settings_frames = Vec::with_capacity(7);
+        for i in 0..7 {
+            let input = raw_input_at(40.0 + i as f64 * 0.1, Vec::new());
+            let started = Instant::now();
+            let _ = ctx.run_ui(input, |ui| app.step(ui));
+            settings_frames.push(started.elapsed().as_micros());
+        }
+        let settings_us = median(&mut settings_frames);
+        let settings_cpu = settings_us as f64 * 8.0 / 10_000.0;
+        assert!(
+            settings_cpu < MAX_UI_CPU_PCT,
+            "UI settings shortcuts panel regression: {settings_us} us ({settings_cpu:.2}% CPU >= {MAX_UI_CPU_PCT:.2}%)"
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn command_palette_goto_line_jumps_to_end_of_target_line() {
+        let ctx = egui::Context::default();
+        let mut app = QuipApp::blank();
+        let source = (1..=500)
+            .map(|n| format!("let item_{n} = {n};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        configure_tab(&mut app, "rust", &source);
+        let _ = ctx.run_ui(raw_input_at(0.0, Vec::new()), |ui| app.step(ui));
+        assert_eq!(app.tabs[0].doc.caret_line_col(), (0, 0));
+
+        // Open Command Palette (⌘⇧P), type "goto 354", and press Enter.
+        let _ = ctx.run_ui(
+            key_input_at(1.0, egui::Key::P, mac_mods(true, false, true), None),
+            |ui| app.step(ui),
+        );
+        assert!(app.palette.open && app.palette.mode == PaletteMode::Commands);
+        let _ = ctx.run_ui(
+            raw_input_at(1.1, vec![egui::Event::Text("goto 354".to_string())]),
+            |ui| app.step(ui),
+        );
+        assert_eq!(app.palette.query, "goto 354");
+        let _ = ctx.run_ui(
+            key_input_at(1.2, egui::Key::Enter, egui::Modifiers::NONE, None),
+            |ui| app.step(ui),
+        );
+
+        assert!(!app.palette.open, "palette should close after jumping to line");
+        let expected_line_text = "let item_354 = 354;";
+        assert_eq!(
+            app.tabs[0].doc.caret_line_col(),
+            (353, expected_line_text.len()),
+            "caret must land at the end of 1-based line 354"
+        );
+
+        // Let editor scroll settle and verify immediate typing appends at the end of line 354.
+        let _ = ctx.run_ui(
+            raw_input_at(1.3, vec![egui::Event::Text(" // here".to_string())]),
+            |ui| app.step(ui),
+        );
+        assert_eq!(app.tabs[0].doc.line(353), "let item_354 = 354; // here");
+    }
+
+    #[test]
+    fn word_wrap_notebook_separators_and_color_profiles_work_end_to_end() {
+        let ctx = egui::Context::default();
+        let mut app = QuipApp::blank();
+        let long_line = "word ".repeat(60); // ~300 cols -> wraps across multiple rows in a 1080px window
+        let source = format!("{long_line}\nshort second line\nthird line");
+        configure_tab(&mut app, "rust", &source);
+        let _ = ctx.run_ui(raw_input_at(0.0, Vec::new()), |ui| app.step(ui));
+        assert!(!app.settings.word_wrap);
+        assert!(!app.settings.line_separators);
+
+        // Toggle Word Wrap via ⌥Z (ensuring macOS Option-Z text "Ω" is swallowed).
+        let _ = ctx.run_ui(
+            key_input_at(1.0, egui::Key::Z, mac_mods(false, true, false), Some("Ω")),
+            |ui| app.step(ui),
+        );
+        assert!(app.settings.word_wrap);
+        assert!(!app.tabs[0].doc.text().contains('Ω'));
+
+        // Enable Notebook Dashed Line Separators via Command Palette command and customize subtle color.
+        app.apply(Some(Command::ToggleLineSeparators), 1.2);
+        assert!(app.settings.line_separators);
+        let custom_sep = egui::Color32::from_rgb(0xE2, 0xE6, 0xEE);
+        app.settings.line_separator_color = Some(custom_sep);
+        let _ = ctx.run_ui(raw_input_at(1.3, Vec::new()), |ui| app.step(ui));
+
+        // Verify line 0 wrapped across multiple visual rows, and visible_spans has 1 span per logical line.
+        let spans = &app.tabs[0].view.visible_spans;
+        assert_eq!(spans.len(), 3);
+        let line0_h = spans[0].2 - spans[0].1;
+        let line1_h = spans[1].2 - spans[1].1;
+        assert!(
+            line0_h > line1_h * 1.9,
+            "wrapped first line ({line0_h}) must span multiple visual rows compared to short line ({line1_h})"
+        );
+        assert_eq!(app.settings.effective_separator_color(&app.colors), custom_sep);
+
+        // Select preset Day & Night color profiles via Command Palette choice & Day/Night toggle.
+        app.apply_palette(PaletteChoice::ColorProfile("paper".to_string()), 1.5);
+        let _ = ctx.run_ui(raw_input_at(1.6, Vec::new()), |ui| app.step(ui));
+        assert_eq!(app.colors.editor_bg, EditorColors::paper_warm().editor_bg);
+        assert!(!app.colors.dark);
+
+        app.apply(Some(Command::ToggleDayNight), 1.7);
+        let _ = ctx.run_ui(raw_input_at(1.8, Vec::new()), |ui| app.step(ui));
+        assert!(app.colors.dark);
+
+        // Save and activate a custom profile and verify Select Color Profile palette lists it.
+        let saved = theme::SavedColorProfile::from_colors("Soft Notebook", &EditorColors::solarized_day());
+        app.settings.custom_profiles.push(saved);
+        app.apply_palette(PaletteChoice::ColorProfile("Soft Notebook".to_string()), 1.9);
+        let _ = ctx.run_ui(raw_input_at(2.0, Vec::new()), |ui| app.step(ui));
+        assert_eq!(app.colors.editor_bg, EditorColors::solarized_day().editor_bg);
+        assert!(
+            app.color_profile_rows()
+                .iter()
+                .any(|row| row.label.starts_with("Soft Notebook")),
+            "saved profile must appear in Select Color Profile palette"
+        );
+    }
+
+    #[test]
+    fn ui_word_wrap_separators_and_appearance_stay_under_one_percent_cpu() {
+        let ctx = egui::Context::default();
+        let mut app = QuipApp::blank();
+        // Build a ~256 KB buffer containing wrapped lines (~160 columns per line) with both
+        // Word Wrap and Notebook Dashed Line Separators enabled!
+        let mut source = String::with_capacity(260_000);
+        let mut idx = 0usize;
+        while source.len() < 256_000 {
+            source.push_str(&format!(
+                "fn wrapped_fn_{idx}() {{\n    let description = \"a long wrapped line {idx} with multiple words so word wrap breaks across rows cleanly in the viewport\";\n    println!(\"{{}}\", description);\n}}\n"
+            ));
+            idx += 1;
+        }
+        configure_tab(&mut app, "rust", &source);
+        app.tabs[0].doc.place(45, false);
+        app.settings.word_wrap = true;
+        app.settings.line_separators = true;
+        app.settings.select_profile("paper", egui::Theme::Light);
+
+        // Warm up initial syntax highlight & wrap prefix.
+        let _ = ctx.run_ui(raw_input_at(0.0, Vec::new()), |ui| app.step(ui));
+        let _ = ctx.run_ui(raw_input_at(10.0, Vec::new()), |ui| app.step(ui));
+
+        // 1. Verify zero idle repaints with Word Wrap + Notebook Dashed Separators active.
+        let idle_out = ctx.run_ui(raw_input_at(10.5, Vec::new()), |ui| app.step(ui));
+        let delay = idle_out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(Duration::MAX);
+        assert!(
+            delay > Duration::from_secs(60),
+            "Idle UI with word wrap + notebook separators scheduled repaint after {:?}",
+            delay
+        );
+
+        // 2. Measure live typing frame time with Word Wrap + Notebook Dashed Separators active.
+        let mut wrap_key_frames = Vec::with_capacity(9);
+        for i in 0..9 {
+            let input = raw_input_at(20.0 + i as f64 * 0.125, vec![egui::Event::Text("x".to_string())]);
+            let started = Instant::now();
+            let _ = ctx.run_ui(input, |ui| app.step(ui));
+            wrap_key_frames.push(started.elapsed().as_micros());
+        }
+        let wrap_us = median(&mut wrap_key_frames);
+        let wrap_cpu = wrap_us as f64 * 8.0 / 10_000.0;
+        assert!(
+            wrap_cpu < MAX_UI_CPU_PCT,
+            "UI word-wrap + notebook-separators typing regression: {wrap_us} us ({wrap_cpu:.2}% CPU >= {MAX_UI_CPU_PCT:.2}%)"
+        );
+
+        // 3. Measure Settings -> Appearance & Color Profiles page frame time.
+        app.settings_panel.show_page(SettingsPage::Appearance);
+        let _ = ctx.run_ui(raw_input_at(30.0, Vec::new()), |ui| app.step(ui));
+        let mut app_frames = Vec::with_capacity(7);
+        for i in 0..7 {
+            let input = raw_input_at(31.0 + i as f64 * 0.1, Vec::new());
+            let started = Instant::now();
+            let _ = ctx.run_ui(input, |ui| app.step(ui));
+            app_frames.push(started.elapsed().as_micros());
+        }
+        let app_us = median(&mut app_frames);
+        let app_cpu = app_us as f64 * 8.0 / 10_000.0;
+        assert!(
+            app_cpu < MAX_UI_CPU_PCT,
+            "UI appearance settings panel regression: {app_us} us ({app_cpu:.2}% CPU >= {MAX_UI_CPU_PCT:.2}%)"
+        );
+    }
+
+    #[test]
+    fn typing_enter_and_space_with_pointer_over_editor_moves_caret_and_sets_text_cursor() {
+        let ctx = egui::Context::default();
+        let mut app = QuipApp::blank();
+        configure_tab(&mut app, "plain", "");
+
+        let run = |ctx: &egui::Context, input: egui::RawInput, app: &mut QuipApp| {
+            let mut out = ctx.run_ui(input, |ui| app.step(ui));
+            out.textures_delta.clear();
+            out
+        };
+
+        // Initial pass lays out the window so hit-testing rects are populated.
+        let _ = run(&ctx, raw_input_at(0.0, Vec::new()), &mut app);
+
+        // 1. Hover over the editable text area (x = 180, y = 45, on line 1) and verify OS text I-beam cursor.
+        let line1_pos = egui::pos2(180.0, 45.0);
+        let out_hover = run(
+            &ctx,
+            raw_input_at(0.1, vec![egui::Event::PointerMoved(line1_pos)]),
+            &mut app,
+        );
+        assert_eq!(
+            out_hover.platform_output.cursor_icon,
+            egui::CursorIcon::Text,
+            "hovering over the editable line area must set the OS I-beam text cursor"
+        );
+
+        // Hovering well below the first line in empty editor canvas space must also show the OS text cursor.
+        let empty_canvas_pos = egui::pos2(240.0, 420.0);
+        let out_below = run(
+            &ctx,
+            raw_input_at(0.2, vec![egui::Event::PointerMoved(empty_canvas_pos)]),
+            &mut app,
+        );
+        assert_eq!(
+            out_below.platform_output.cursor_icon,
+            egui::CursorIcon::Text,
+            "hovering over empty space below existing lines must still set the OS I-beam text cursor"
+        );
+
+        // Hovering over the line-number gutter (x = 12) keeps the standard pointer cursor.
+        let out_gutter = run(
+            &ctx,
+            raw_input_at(0.3, vec![egui::Event::PointerMoved(egui::pos2(12.0, 45.0))]),
+            &mut app,
+        );
+        assert_eq!(
+            out_gutter.platform_output.cursor_icon,
+            egui::CursorIcon::Default,
+            "hovering over the line-number gutter should keep the standard pointer"
+        );
+
+        // 2. Click onto line 1 with the mouse pointer and leave the mouse pointer resting on line 1!
+        let _ = run(
+            &ctx,
+            raw_input_at(
+                0.4,
+                vec![
+                    egui::Event::PointerMoved(line1_pos),
+                    egui::Event::PointerButton {
+                        pos: line1_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: line1_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ),
+            &mut app,
+        );
+
+        // 3. Type "hello world" (including Space, which previously triggered egui FAKE_PRIMARY_CLICKED!).
+        let _ = run(
+            &ctx,
+            raw_input_at(
+                0.5,
+                vec![
+                    egui::Event::Text("hello".to_string()),
+                    egui::Event::Key {
+                        key: egui::Key::Space,
+                        physical_key: Some(egui::Key::Space),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::Text(" ".to_string()),
+                    egui::Event::Text("world".to_string()),
+                ],
+            ),
+            &mut app,
+        );
+        assert_eq!(app.tabs[0].doc.text(), "hello world");
+        assert_eq!(app.tabs[0].doc.caret_line_col(), (0, 11));
+        let caret_line1 = app.tabs[0]
+            .view
+            .last_caret_pos
+            .expect("active blinking caret must be rendered on line 1");
+
+        // 4. Press Enter while the mouse pointer is STILL resting on line 1!
+        let _ = run(
+            &ctx,
+            key_input_at(0.6, egui::Key::Enter, egui::Modifiers::NONE, None),
+            &mut app,
+        );
+        assert_eq!(app.tabs[0].doc.text(), "hello world\n");
+        assert_eq!(app.tabs[0].doc.line_count(), 2);
+        assert_eq!(
+            app.tabs[0].doc.caret_line_col(),
+            (1, 0),
+            "pressing Enter must move the active caret onto the newly created line"
+        );
+        let caret_line2 = app.tabs[0]
+            .view
+            .last_caret_pos
+            .expect("active blinking caret must be rendered on line 2");
+        assert!(
+            caret_line2.y > caret_line1.y + 15.0,
+            "rendered blinking caret Y ({}) must advance to the new line below line 1 ({})",
+            caret_line2.y,
+            caret_line1.y
+        );
+        assert!(
+            caret_line2.x < caret_line1.x,
+            "rendered blinking caret X ({}) must return to column 0 (< {})",
+            caret_line2.x,
+            caret_line1.x
+        );
+
+        // 5. Continue typing on the new line (plus Tab + ArrowUp + ArrowDown) and verify focus never leaves the editor.
+        let _ = run(
+            &ctx,
+            raw_input_at(
+                0.7,
+                vec![
+                    egui::Event::Key {
+                        key: egui::Key::Tab,
+                        physical_key: Some(egui::Key::Tab),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::Text("second line".to_string()),
+                ],
+            ),
+            &mut app,
+        );
+        assert_eq!(app.tabs[0].doc.text(), "hello world\n    second line");
+        assert_eq!(app.tabs[0].doc.caret_line_col(), (1, 15));
+        assert!(
+            ctx.memory(|m| m.has_focus(Id::unique(EDITOR_ID))),
+            "Tab must indent without moving focus away from the editor"
+        );
+
+        // ArrowUp / ArrowDown must move caret vertically without losing focus to tab/status bars.
+        let _ = run(
+            &ctx,
+            key_input_at(0.8, egui::Key::ArrowUp, egui::Modifiers::NONE, None),
+            &mut app,
+        );
+        assert_eq!(app.tabs[0].doc.caret_line_col().0, 0);
+        assert!(
+            ctx.memory(|m| m.has_focus(Id::unique(EDITOR_ID))),
+            "ArrowUp must keep keyboard focus locked on the editor"
+        );
+        let _ = run(
+            &ctx,
+            key_input_at(0.9, egui::Key::ArrowDown, egui::Modifiers::NONE, None),
+            &mut app,
+        );
+        assert_eq!(app.tabs[0].doc.caret_line_col().0, 1);
+        assert!(
+            ctx.memory(|m| m.has_focus(Id::unique(EDITOR_ID))),
+            "ArrowDown must keep keyboard focus locked on the editor"
         );
     }
 }

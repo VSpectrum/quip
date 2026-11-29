@@ -14,11 +14,21 @@
 //!   features (`quip-extensions`), save-triggered JSON-line linters, and automatic
 //!   Python virtualenv discovery (`.venv`, `venv`, `.venvs`, `.envs`, `PATH`).
 
+//! - **Workspace file tree & fuzzy picker**: Optional collapsible sidebar (`⌘B`, `⌘⇧O`, or
+//!   `quip <folder>`) and workspace-aware file opening from `Go to File` (`⌘P`) and the
+//!   Command Palette (`⌘⇧P`) (`quip-project`).
+//! - **Settings & remappable shortcuts**: Persistent `settings.toml` and interactive Settings
+//!   panel (`⌘,`) with live shortcut recording, conflict detection, and defaults restoration.
+
+use std::path::PathBuf;
+
 mod app;
 mod chrome;
 mod editor;
 mod input;
+mod keymap;
 mod project;
+mod settings;
 mod theme;
 
 /// Focus widget ID for the main code editor canvas.
@@ -27,10 +37,18 @@ pub const EDITOR_ID: &str = "quip-editor";
 pub const PALETTE_ID: &str = "quip-palette";
 /// Focus widget ID for the find bar search input.
 pub const FIND_ID: &str = "quip-find";
+/// Focus widget ID for the keyboard shortcuts search input inside Settings.
+pub const SETTINGS_FILTER_ID: &str = "quip-settings-filter";
 
 fn main() -> eframe::Result<()> {
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .try_init();
+
+    let startup_paths: Vec<PathBuf> = std::env::args_os()
+        .skip(1)
+        .filter(|arg| !arg.to_string_lossy().starts_with('-'))
+        .map(PathBuf::from)
+        .collect();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -45,6 +63,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Quip",
         options,
-        Box::new(|cc| Ok(Box::new(app::QuipApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(app::QuipApp::new(cc, startup_paths)))),
     )
 }
