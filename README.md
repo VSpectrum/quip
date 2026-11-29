@@ -39,8 +39,8 @@ Open a saved `.rs` file inside a Cargo project and, if `rust-analyzer` is on you
 | `quip-bench` | *(internal `quip-core`, `quip-syntax`, `quip-project` only)* | Zero-dependency release timing & CPU budget enforcement |
 
 ### Optional External Language Tools
-- **Rust LSP**: `rust-analyzer` on `PATH` (provides completions and live diagnostics for `.rs` files).
-- **Python LSP**: `pylsp` (Python LSP Server) installed either inside the selected project virtualenv (`.venv/bin/pylsp`) or on `PATH`.
+- **Rust LSP**: `rust-analyzer` inside `<project>/.lsp`, in the global LSP folder (`~/Library/Application Support/Quip/lsp`), configured in **Settings → Language Servers**, or on `PATH` (provides completions and live diagnostics for `.rs` files).
+- **Python LSP**: `pylsp` (Python LSP Server) inside `<project>/.lsp`, in **Settings → Language Servers** (`~/Library/Application Support/Quip/lsp` or a custom override), inside the selected project virtualenv (`.venv/bin/pylsp`), or on `PATH`.
 - **Custom Language Servers & Linters**: Any stdio LSP server or JSON-line linter configured via a `*/quip.toml` feature file.
 
 ---
@@ -167,7 +167,7 @@ Press **`⌘,`** (or run **Settings** / **Keyboard Shortcuts** from the command 
 | ⌘⇧P | Command palette (commands, workspace files, or `goto <line>`) |
 | ⌘P | Go to file |
 | ⌃G | Go to line (places cursor at end of line) |
-| ⌘, | Settings (General, Appearance & Color Profiles, Keyboard Shortcuts) |
+| ⌘, | Settings (General, Appearance & Color Profiles, Language Servers, Keyboard Shortcuts) |
 | ⌥Z | Toggle word wrap |
 | *(palette / settings)* | Toggle auto-closing braces, brackets & quotes (enabled by default) |
 | *(palette / settings)* | Toggle notebook dashed line separators |

@@ -19,7 +19,8 @@ use std::time::Duration;
 
 use quip_core::{Diagnostic, DiagnosticOrigin, Document};
 use quip_extensions::{
-    discover_pythons, interpreter_from_executable, language_server_settings, FeatureHost, FeatureManifest,
+    discover_pythons, expand_user_path, format_lsp_not_found, interpreter_from_executable,
+    language_server_settings, resolve_lsp_command, FeatureHost, FeatureManifest, LspResolveContext,
     PythonInterpreter,
 };
 use quip_lsp::{CompletionEntry, LspClient, LspLaunch, LspStatus};
@@ -32,7 +33,7 @@ use crate::chrome::{
 use crate::editor::{self, FindHit, ViewState};
 use crate::input::{self, Command, FocusTarget};
 use crate::project::SidebarAction;
-use crate::settings::{self, Settings, SettingsPage, SettingsPanel};
+use crate::settings::{self, LspBrowseRequest, LspSettingsContext, Settings, SettingsPage, SettingsPanel};
 use crate::theme::{self, EditorColors};
 use crate::EDITOR_ID;
 
@@ -75,8 +76,9 @@ struct Tab {
     diagnostics: Vec<Diagnostic>,
     uri: Option<String>,
     lsp_root: Option<PathBuf>,
-    /// Python executable this tab's language server was started with. Empty for other languages.
+    /// Resolved LSP executable (and active Python executable, for Python) for `ServerKey`.
     lsp_tool: String,
+    lsp_generation: u64,
     lsp_opened: bool,
     sent_revision: u64,
     change_at: Option<f64>,
@@ -105,6 +107,7 @@ impl Tab {
             uri: None,
             lsp_root: None,
             lsp_tool: String::new(),
+            lsp_generation: 0,
             lsp_opened: false,
             sent_revision: 0,
             change_at: None,
@@ -184,6 +187,7 @@ struct Services {
     linter_tx: Sender<LinterDone>,
     linter_rx: Receiver<LinterDone>,
     completion_epoch: u64,
+    lsp_generation: u64,
 }
 
 impl Services {
@@ -195,6 +199,7 @@ impl Services {
             linter_tx,
             linter_rx,
             completion_epoch: 0,
+            lsp_generation: 1,
         }
     }
 }
@@ -208,6 +213,7 @@ enum Dialog {
     OpenFolder,
     SaveAs { index: usize, close_after: bool },
     PickPython,
+    BrowseLsp(LspBrowseRequest),
 }
 
 pub struct QuipApp {
@@ -453,27 +459,90 @@ impl QuipApp {
         }
     }
 
+    fn invalidate_lsp_resolution(&mut self) {
+        self.services.lsp_generation = self.services.lsp_generation.wrapping_add(1).max(1);
+        self.services.failed.clear();
+        self.settings_panel.invalidate_lsp_preview();
+        if self.note.contains("not found") {
+            self.note.clear();
+        }
+    }
+
     fn launch_for(
         &mut self,
         feature_id: &str,
         lsp: &quip_extensions::ProcessSpec,
         root: &Path,
         file: &Path,
-    ) -> (LspLaunch, String) {
+    ) -> (Result<LspLaunch, String>, String) {
         if feature_id != "python" {
-            return (LspLaunch::new(&lsp.command, lsp.args.clone()), String::new());
+            let resolve_ctx = LspResolveContext {
+                project_folder: self.project.root.as_deref(),
+                local_lsp_dir: &self.settings.local_lsp_dir,
+                override_path: self.settings.lsp_servers.get(feature_id).map(String::as_str),
+                global_lsp_dir: &self.settings.global_lsp_dir,
+                bundled_venv_server: None,
+                path_env: None,
+                home_dir: None,
+            };
+            return match resolve_lsp_command(feature_id, &lsp.command, &resolve_ctx) {
+                Some(resolved) => {
+                    let cmd = resolved.executable.to_string_lossy().into_owned();
+                    let tool = cmd.clone();
+                    (Ok(LspLaunch::new(cmd, lsp.args.clone())), tool)
+                }
+                None => (
+                    Err(format_lsp_not_found(
+                        &lsp.command,
+                        self.project.root.is_some(),
+                        &self.settings.local_lsp_dir,
+                    )),
+                    format!("missing:{}", lsp.command),
+                ),
+            };
         }
+
         self.ensure_pythons(root, file);
-        let Some(interpreter) = self.active_python(root) else {
-            return (LspLaunch::new(&lsp.command, lsp.args.clone()), String::new());
+        let interpreter = self.active_python(root);
+        let bundled = interpreter
+            .as_ref()
+            .and_then(|interp| interp.bundled_server(&lsp.command));
+        let resolve_ctx = LspResolveContext {
+            project_folder: self.project.root.as_deref(),
+            local_lsp_dir: &self.settings.local_lsp_dir,
+            override_path: self.settings.lsp_servers.get("python").map(String::as_str),
+            global_lsp_dir: &self.settings.global_lsp_dir,
+            bundled_venv_server: bundled.as_deref(),
+            path_env: None,
+            home_dir: None,
         };
-        let (command, args) = interpreter.server_command(&lsp.command, &lsp.args);
-        let settings = language_server_settings(&interpreter);
-        let mut launch = LspLaunch::new(command, args);
-        launch.env = interpreter.process_env();
-        launch.initialization_options = settings.clone();
-        launch.settings = settings;
-        (launch, interpreter.python.display().to_string())
+        let py_key = interpreter
+            .as_ref()
+            .map(|interp| interp.python.display().to_string())
+            .unwrap_or_default();
+
+        match resolve_lsp_command("python", &lsp.command, &resolve_ctx) {
+            Some(resolved) => {
+                let cmd = resolved.executable.to_string_lossy().into_owned();
+                let tool = format!("{cmd}|{py_key}");
+                let mut launch = LspLaunch::new(cmd, lsp.args.clone());
+                if let Some(interpreter) = interpreter {
+                    let settings = language_server_settings(&interpreter);
+                    launch.env = interpreter.process_env();
+                    launch.initialization_options = settings.clone();
+                    launch.settings = settings;
+                }
+                (Ok(launch), tool)
+            }
+            None => (
+                Err(format_lsp_not_found(
+                    &lsp.command,
+                    self.project.root.is_some(),
+                    &self.settings.local_lsp_dir,
+                )),
+                format!("missing:{}|{py_key}", lsp.command),
+            ),
+        }
     }
 
     fn ensure_pythons(&mut self, root: &Path, file: &Path) {
@@ -553,6 +622,20 @@ impl QuipApp {
         self.open_palette(PaletteMode::Interpreters, now);
     }
 
+    fn active_python_ref(&self) -> Option<&PythonInterpreter> {
+        let root = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| tab.lsp_root.as_deref())?;
+        let project = self.pythons.get(root)?;
+        if let Some(path) = &project.selected {
+            if let Some(found) = project.interpreters.iter().find(|item| &item.python == path) {
+                return Some(found);
+            }
+        }
+        project.interpreters.first()
+    }
+
     fn select_python(&mut self, python: PathBuf) {
         let Some(root) = self.python_root_of_active() else {
             self.note = "Open a Python file to choose an interpreter".to_string();
@@ -576,10 +659,12 @@ impl QuipApp {
             if tab.feature_id.as_deref() == Some("python") && tab.lsp_root.as_deref() == Some(root.as_path()) {
                 tab.lsp_opened = false;
                 tab.lsp_tool.clear();
+                tab.lsp_generation = 0;
                 tab.diagnostics
                     .retain(|diag| diag.origin != DiagnosticOrigin::LanguageServer);
             }
         }
+        self.settings_panel.invalidate_lsp_preview();
         let label = self
             .active_python(&root)
             .map(|item| item.label)
@@ -655,47 +740,88 @@ impl QuipApp {
             self.tabs[index].needs_did_save = false;
             return;
         };
-        let root = quip_extensions::find_project_root(&path, &lsp.root_markers, self.project.root.as_deref());
-        let (launch, tool) = self.launch_for(&feature_id, &lsp, &root, &path);
-        if self.tabs[index].lsp_tool != tool {
-            let old = ServerKey {
+
+        let needs_resolve = self.tabs[index].lsp_generation != self.services.lsp_generation
+            || self.tabs[index].lsp_root.is_none()
+            || self.tabs[index].uri.is_none();
+
+        if needs_resolve {
+            let root = quip_extensions::find_project_root(
+                &path,
+                &lsp.root_markers,
+                self.project.root.as_deref(),
+            );
+            let (launch_res, tool) = self.launch_for(&feature_id, &lsp, &root, &path);
+            let old_uri = self.tabs[index].uri.clone();
+            let old_root = self.tabs[index].lsp_root.replace(root.clone());
+            let old_tool = std::mem::replace(&mut self.tabs[index].lsp_tool, tool);
+            self.tabs[index].uri = Some(quip_lsp::file_uri(&path));
+            self.tabs[index].lsp_generation = self.services.lsp_generation;
+
+            if old_root.as_deref() != Some(root.as_path()) || old_tool != self.tabs[index].lsp_tool
+            {
+                if let Some(prev_root) = old_root {
+                    let old_key = ServerKey {
+                        feature: feature_id.clone(),
+                        root: prev_root,
+                        tool: old_tool,
+                    };
+                    if self.tabs[index].lsp_opened {
+                        if let Some(prev_uri) = old_uri.as_deref() {
+                            if let Some(client) = self.services.clients.get_mut(&old_key) {
+                                client.did_close(prev_uri);
+                            }
+                        }
+                    }
+                    let still_used = self
+                        .tabs
+                        .iter()
+                        .any(|tab| tab_key(tab).as_ref() == Some(&old_key));
+                    if !still_used {
+                        self.services.clients.remove(&old_key);
+                        self.services.failed.remove(&old_key);
+                    }
+                }
+                self.tabs[index].lsp_opened = false;
+                self.tabs[index]
+                    .diagnostics
+                    .retain(|diag| diag.origin != DiagnosticOrigin::LanguageServer);
+            }
+
+            let key = ServerKey {
                 feature: feature_id.clone(),
                 root: root.clone(),
-                tool: std::mem::replace(&mut self.tabs[index].lsp_tool, tool),
+                tool: self.tabs[index].lsp_tool.clone(),
             };
-            self.tabs[index].lsp_opened = false;
-            self.tabs[index]
-                .diagnostics
-                .retain(|diag| diag.origin != DiagnosticOrigin::LanguageServer);
-            let still_used = self.tabs.iter().any(|tab| tab_key(tab).as_ref() == Some(&old));
-            if !still_used {
-                self.services.clients.remove(&old);
-                self.services.failed.remove(&old);
+            if !self.services.failed.contains_key(&key)
+                && !self.services.clients.contains_key(&key)
+            {
+                match launch_res.and_then(|launch| LspClient::spawn(&launch, &root)) {
+                    Ok(client) => {
+                        self.services.clients.insert(key, client);
+                    }
+                    Err(err) => {
+                        self.note = err.clone();
+                        self.services.failed.insert(key, err);
+                        return;
+                    }
+                }
             }
         }
+
+        let Some(root) = self.tabs[index].lsp_root.clone() else {
+            return;
+        };
+        let Some(uri) = self.tabs[index].uri.clone() else {
+            return;
+        };
         let key = ServerKey {
             feature: feature_id,
-            root: root.clone(),
+            root,
             tool: self.tabs[index].lsp_tool.clone(),
         };
-        let uri = quip_lsp::file_uri(&path);
-        self.tabs[index].lsp_root = Some(root.clone());
-        self.tabs[index].uri = Some(uri.clone());
-
         if self.services.failed.contains_key(&key) {
             return;
-        }
-        if !self.services.clients.contains_key(&key) {
-            match LspClient::spawn(&launch, &root) {
-                Ok(client) => {
-                    self.services.clients.insert(key.clone(), client);
-                }
-                Err(err) => {
-                    self.note = err.clone();
-                    self.services.failed.insert(key, err);
-                    return;
-                }
-            }
         }
 
         let language_id = self.tabs[index].language_id.clone();
@@ -948,6 +1074,10 @@ impl QuipApp {
                     self.settings_panel.show_page(SettingsPage::General);
                 }
             }
+            Command::OpenLanguageServers => {
+                self.palette.open = false;
+                self.settings_panel.show_page(SettingsPage::LanguageServers);
+            }
             Command::KeyboardShortcuts => {
                 self.palette.open = false;
                 self.settings_panel.show_page(SettingsPage::Shortcuts);
@@ -1094,11 +1224,13 @@ impl QuipApp {
         if self.sidebar && self.settings.reveal_active_file {
             self.reveal_active_in_tree(false);
         }
+        self.invalidate_lsp_resolution();
     }
 
     fn close_folder(&mut self) {
         self.project = Project::default();
         self.sidebar = false;
+        self.invalidate_lsp_resolution();
     }
 
     fn refresh_workspace(&mut self, now: f64) {
@@ -1185,6 +1317,7 @@ impl QuipApp {
         tab.uri = None;
         tab.lsp_root = None;
         tab.lsp_tool.clear();
+        tab.lsp_generation = 0;
     }
 
     fn save_tab(&mut self, index: usize, close_after: bool) {
@@ -1255,6 +1388,7 @@ impl QuipApp {
         tab.tree_revision = u64::MAX;
         tab.diagnostics.clear();
         tab.lsp_opened = false;
+        tab.lsp_generation = 0;
         match bound {
             Some(bound) => {
                 tab.language_id = bound.language_id;
@@ -1348,6 +1482,7 @@ impl QuipApp {
     fn reload_features(&mut self) {
         self.services.clients.clear();
         self.services.failed.clear();
+        self.services.lsp_generation = self.services.lsp_generation.wrapping_add(1).max(1);
         self.host = FeatureHost::with_builtins();
         let mut notes = Vec::new();
         for dir in feature_dirs() {
@@ -1359,8 +1494,10 @@ impl QuipApp {
             self.tabs[index].uri = None;
             self.tabs[index].lsp_root = None;
             self.tabs[index].lsp_tool.clear();
+            self.tabs[index].lsp_generation = 0;
             self.bind_language(index);
         }
+        self.settings_panel.invalidate_lsp_preview();
         self.note = if notes.is_empty() {
             format!("{} features loaded", self.host.features().len())
         } else {
@@ -1378,9 +1515,13 @@ impl QuipApp {
         };
         self.services.failed.remove(&key);
         self.services.clients.remove(&key);
-        if let Some(tab) = self.tabs.get_mut(self.active) {
-            tab.lsp_opened = false;
+        for tab in &mut self.tabs {
+            if tab_key(tab).as_ref() == Some(&key) {
+                tab.lsp_opened = false;
+                tab.lsp_generation = 0;
+            }
         }
+        self.settings_panel.invalidate_lsp_preview();
         self.note = "Restarting language server".to_string();
     }
 
@@ -1543,6 +1684,65 @@ impl QuipApp {
                 if let Some(path) = picker.save_file() {
                     if self.write_to(index, &path, true) && close_after {
                         self.close_tab_now(index);
+                    }
+                }
+            }
+            Dialog::BrowseLsp(req) => {
+                let home = std::env::var_os("HOME").map(PathBuf::from);
+                match req {
+                    LspBrowseRequest::LocalFolder => {
+                        let mut picker = rfd::FileDialog::new();
+                        if let Some(dir) = self.project.root.clone().or_else(|| self.dialog_dir()) {
+                            picker = picker.set_directory(dir);
+                        }
+                        if let Some(chosen) = picker.pick_folder() {
+                            self.settings.local_lsp_dir = settings::abbreviate_path(
+                                &chosen,
+                                self.project.root.as_deref(),
+                                home.as_deref(),
+                            );
+                            self.invalidate_lsp_resolution();
+                            self.persist_settings();
+                        }
+                    }
+                    LspBrowseRequest::GlobalFolder => {
+                        let mut picker = rfd::FileDialog::new();
+                        let start = expand_user_path(
+                            &self.settings.global_lsp_dir,
+                            None,
+                            home.as_deref(),
+                        )
+                        .filter(|p| p.is_dir())
+                        .or_else(|| home.clone());
+                        if let Some(dir) = start {
+                            picker = picker.set_directory(dir);
+                        }
+                        if let Some(chosen) = picker.pick_folder() {
+                            self.settings.global_lsp_dir =
+                                settings::abbreviate_path(&chosen, None, home.as_deref());
+                            self.invalidate_lsp_resolution();
+                            self.persist_settings();
+                        }
+                    }
+                    LspBrowseRequest::ServerExecutable { feature_id } => {
+                        let mut picker = rfd::FileDialog::new();
+                        let start = expand_user_path(
+                            &self.settings.global_lsp_dir,
+                            None,
+                            home.as_deref(),
+                        )
+                        .filter(|p| p.is_dir())
+                        .or_else(|| self.dialog_dir());
+                        if let Some(dir) = start {
+                            picker = picker.set_directory(dir);
+                        }
+                        if let Some(chosen) = picker.pick_file() {
+                            let formatted =
+                                settings::abbreviate_path(&chosen, None, home.as_deref());
+                            self.settings.lsp_servers.insert(feature_id, formatted);
+                            self.invalidate_lsp_resolution();
+                            self.persist_settings();
+                        }
                     }
                 }
             }
@@ -1835,6 +2035,10 @@ impl QuipApp {
             });
         match status_action {
             chrome::StatusAction::SelectInterpreter => self.open_python_palette(now),
+            chrome::StatusAction::OpenLanguageServers => {
+                self.palette.open = false;
+                self.settings_panel.show_page(SettingsPage::LanguageServers);
+            }
             chrome::StatusAction::GoToLine => {
                 self.settings_panel.close();
                 self.open_palette(PaletteMode::GoToLine, now);
@@ -2025,14 +2229,27 @@ impl QuipApp {
 
         if self.settings_panel.open {
             let prev_hidden = self.settings.show_hidden_files;
-            let changed = settings::show(
+            let py_interp = self.active_python_ref().cloned();
+            let lsp_ctx = LspSettingsContext {
+                host: &self.host,
+                project_folder: self.project.root.as_deref(),
+                python_interpreter: py_interp.as_ref(),
+            };
+            let settings_out = settings::show(
                 ui,
                 &mut self.settings_panel,
                 &mut self.settings,
                 self.settings_file.as_deref(),
+                &lsp_ctx,
                 &colors,
             );
-            if changed {
+            if let Some(browse) = self.settings_panel.pending_browse.take() {
+                self.dialog = Some(Dialog::BrowseLsp(browse));
+            }
+            if settings_out.lsp_changed {
+                self.invalidate_lsp_resolution();
+            }
+            if settings_out.changed {
                 if self.settings.show_hidden_files != prev_hidden {
                     if let Some(tree) = &mut self.project.tree {
                         tree.set_show_hidden(self.settings.show_hidden_files);
@@ -3077,5 +3294,168 @@ mod tests {
             |ui| app.step(ui),
         );
         assert_eq!(app.tabs[0].doc.text(), "fn main() {\n    {\n}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_lsp_folder_and_global_lsp_settings_work_end_to_end() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn write_mock_lsp(path: &Path) {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            let script = "#!/bin/sh\nbody='{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{}}}'\nprintf \"Content-Length: %d\\r\\n\\r\\n%s\" \"${#body}\" \"$body\"\nwhile IFS= read -r _; do :; done\n";
+            fs::write(path, script).unwrap();
+            let mut perms = fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(path, perms).unwrap();
+        }
+
+        let sandbox = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../target/quip-lsp-e2e-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&sandbox);
+        let project = sandbox.join("workspace");
+        let global_dir = sandbox.join("global-lsp");
+        let override_bin = sandbox.join("override/quip-mock-pylsp");
+        fs::create_dir_all(&project).unwrap();
+        let py_file = project.join("main.py");
+        fs::write(&py_file, "x = 1\n").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = QuipApp::blank();
+        // Overlay Python feature with a dedicated mock server name so host PATH cannot interfere.
+        app.host
+            .load_str(
+                r#"
+id = "python"
+name = "Python"
+[language]
+id = "python"
+extensions = ["py"]
+[lsp]
+command = "quip-mock-pylsp"
+"#,
+                quip_extensions::FeatureOrigin::Builtin,
+            )
+            .unwrap();
+        app.settings.global_lsp_dir = global_dir.display().to_string();
+
+        // 1. General text editor mode (no folder open) and no global/PATH binary -> reports not found.
+        app.open_path(py_file.clone());
+        assert!(app.project.root.is_none());
+        let _ = ctx.run_ui(raw_input_at(0.0, Vec::new()), |ui| app.step(ui));
+        assert_eq!(
+            app.server_label(app.active),
+            "quip-mock-pylsp not found (checked global LSP, PATH)"
+        );
+
+        // 2. Even if `.lsp` exists inside `project`, when NO folder is opened in Quip it stays in
+        //    general editor mode and checks Global LSP settings rather than `.lsp`.
+        let local_bin = project.join(".lsp/bin/quip-mock-pylsp");
+        write_mock_lsp(&local_bin);
+        app.invalidate_lsp_resolution();
+        let _ = ctx.run_ui(raw_input_at(0.2, Vec::new()), |ui| app.step(ui));
+        assert_eq!(
+            app.server_label(app.active),
+            "quip-mock-pylsp not found (checked global LSP, PATH)"
+        );
+
+        // 3. Install binary into Global LSP folder -> general text editor mode finds & starts it!
+        let global_bin = global_dir.join("python/bin/quip-mock-pylsp");
+        write_mock_lsp(&global_bin);
+        app.invalidate_lsp_resolution();
+        let _ = ctx.run_ui(raw_input_at(0.4, Vec::new()), |ui| app.step(ui));
+        assert!(
+            app.tabs[app.active]
+                .lsp_tool
+                .starts_with(global_bin.to_str().unwrap()),
+            "expected global LSP binary when no folder is open, got {}",
+            app.tabs[app.active].lsp_tool
+        );
+
+        // 4. Per-language override in Settings takes precedence over Global LSP folder when no folder is open.
+        write_mock_lsp(&override_bin);
+        app.settings
+            .lsp_servers
+            .insert("python".to_string(), override_bin.display().to_string());
+        app.invalidate_lsp_resolution();
+        let _ = ctx.run_ui(raw_input_at(0.6, Vec::new()), |ui| app.step(ui));
+        assert!(
+            app.tabs[app.active]
+                .lsp_tool
+                .starts_with(override_bin.to_str().unwrap()),
+            "expected per-language override when no folder is open, got {}",
+            app.tabs[app.active].lsp_tool
+        );
+
+        // 5. Open the project folder -> `.lsp` in the opened project folder takes top priority!
+        app.open_path(project.clone());
+        assert_eq!(app.project.root.as_deref(), Some(project.as_path()));
+        let _ = ctx.run_ui(raw_input_at(0.8, Vec::new()), |ui| app.step(ui));
+        assert!(
+            app.tabs[app.active]
+                .lsp_tool
+                .starts_with(local_bin.to_str().unwrap()),
+            "expected project `.lsp` binary when folder is open, got {}",
+            app.tabs[app.active].lsp_tool
+        );
+
+        // Wait briefly for mock LSP initialize response to settle to Ready.
+        for step in 0..200 {
+            let _ = ctx.run_ui(raw_input_at(1.0 + step as f64 * 0.01, Vec::new()), |ui| {
+                app.step(ui)
+            });
+            if app.server_label(app.active) == "quip-mock-pylsp" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.server_label(app.active), "quip-mock-pylsp");
+
+        // 6. Open Settings -> Language Servers page and verify zero idle repaints & < 1% CPU budget.
+        app.apply(Some(Command::OpenLanguageServers), 10.0);
+        assert!(app.settings_panel.open);
+        assert_eq!(app.settings_panel.page, SettingsPage::LanguageServers);
+        let _ = ctx.run_ui(raw_input_at(10.2, Vec::new()), |ui| app.step(ui));
+        let _ = ctx.run_ui(raw_input_at(10.5, Vec::new()), |ui| app.step(ui));
+        let idle_out = ctx.run_ui(raw_input_at(11.0, Vec::new()), |ui| app.step(ui));
+        let delay = idle_out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(Duration::MAX);
+        assert!(
+            delay > Duration::from_secs(60),
+            "Language Servers settings page scheduled an idle repaint after {:?}",
+            delay
+        );
+
+        let mut lsp_page_frames = Vec::with_capacity(7);
+        for i in 0..7 {
+            let input = raw_input_at(12.0 + i as f64 * 0.1, Vec::new());
+            let started = Instant::now();
+            let _ = ctx.run_ui(input, |ui| app.step(ui));
+            lsp_page_frames.push(started.elapsed().as_micros());
+        }
+        let page_us = median(&mut lsp_page_frames);
+        let page_cpu = page_us as f64 * 8.0 / 10_000.0;
+        assert!(
+            page_cpu < MAX_UI_CPU_PCT,
+            "UI Language Servers settings page regression: {page_us} us ({page_cpu:.2}% CPU >= {MAX_UI_CPU_PCT:.2}%)"
+        );
+
+        // 7. Close the project folder -> switches back from `.lsp` to the global setting.
+        app.settings_panel.close();
+        app.apply(Some(Command::CloseFolder), 15.0);
+        let _ = ctx.run_ui(raw_input_at(15.2, Vec::new()), |ui| app.step(ui));
+        assert!(
+            app.tabs[app.active]
+                .lsp_tool
+                .starts_with(override_bin.to_str().unwrap())
+        );
+
+        app.services.clients.clear();
+        let _ = fs::remove_dir_all(&sandbox);
     }
 }

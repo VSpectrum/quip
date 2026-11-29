@@ -354,6 +354,7 @@ pub enum TabAction {
 pub enum StatusAction {
     None,
     SelectInterpreter,
+    OpenLanguageServers,
     GoToLine,
 }
 
@@ -385,7 +386,20 @@ pub fn status(
             }
         }
         dot(ui, colors);
-        ui.label(RichText::new(server).size(11.5).color(colors.muted));
+        if !server.is_empty() && server != "plain text" {
+            let srv_resp = ui.add(
+                egui::Label::new(RichText::new(server).size(11.5).color(colors.muted))
+                    .sense(Sense::click()),
+            );
+            if srv_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if srv_resp.clicked() {
+                action = StatusAction::OpenLanguageServers;
+            }
+        } else {
+            ui.label(RichText::new(server).size(11.5).color(colors.muted));
+        }
         if !position.is_empty() {
             dot(ui, colors);
             let pos_resp = ui.add(

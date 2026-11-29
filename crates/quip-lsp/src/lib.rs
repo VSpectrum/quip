@@ -209,10 +209,11 @@ impl LspClient {
                 }
                 Ok(Incoming::Closed) => {
                     if !matches!(self.status, LspStatus::Failed(_)) {
+                        let name = command_name(&self.command);
                         let detail = if self.stderr_tail.is_empty() {
-                            format!("{} stopped", self.command)
+                            format!("{name} stopped")
                         } else {
-                            format!("{} stopped: {}", self.command, self.stderr_tail)
+                            format!("{name} stopped: {}", self.stderr_tail)
                         };
                         self.status = LspStatus::Failed(detail);
                     }
@@ -220,7 +221,8 @@ impl LspClient {
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     if !matches!(self.status, LspStatus::Failed(_)) {
-                        self.status = LspStatus::Failed(format!("{} stopped", self.command));
+                        self.status =
+                            LspStatus::Failed(format!("{} stopped", command_name(&self.command)));
                     }
                     break;
                 }
@@ -230,7 +232,7 @@ impl LspClient {
             if !matches!(self.status, LspStatus::Failed(_)) {
                 self.status = LspStatus::Failed(format!(
                     "{} exited ({status})",
-                    self.command
+                    command_name(&self.command)
                 ));
             }
         }
@@ -724,9 +726,13 @@ fn command_name(command: &str) -> &str {
 
 fn spawn_message(command: &str, err: &std::io::Error) -> String {
     if err.kind() == std::io::ErrorKind::NotFound {
-        format!("{command} was not found on PATH")
+        if command.contains('/') || command.contains('\\') {
+            format!("{command} was not found")
+        } else {
+            format!("{command} was not found on PATH")
+        }
     } else {
-        format!("could not start {command}: {err}")
+        format!("could not start {}: {err}", command_name(command))
     }
 }
 

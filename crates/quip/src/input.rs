@@ -40,6 +40,7 @@ pub enum Command {
     GoToLine,
     CommandPalette,
     OpenSettings,
+    OpenLanguageServers,
     KeyboardShortcuts,
     ReloadFeatures,
     RestartLanguageServer,

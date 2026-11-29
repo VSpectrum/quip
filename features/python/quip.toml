@@ -6,7 +6,9 @@
 # folders such as .venvs and .envs) and starts the server with the
 # interpreter you pick from the status bar. pylsp reads that interpreter
 # as the Jedi environment, so completions follow the selected environment.
-# If the environment has its own pylsp, that copy is used.
+# Language servers are resolved in order: <project>/.lsp (when a folder is
+# open), Settings -> Language Servers (per-language override or global LSP
+# folder), the active virtualenv (.venv/bin/pylsp), and finally PATH.
 
 id = "python"
 name = "Python"

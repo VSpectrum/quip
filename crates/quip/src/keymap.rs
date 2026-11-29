@@ -191,6 +191,7 @@ pub const ACTIONS: &[Action] = &[
     Action { command: Command::ToggleSyntax, id: "toggle_syntax_tree", label: "Toggle Syntax Tree", listed: true, defaults: &[chord(CMD | SHIFT, Key::A)] },
     Action { command: Command::OpenSettings, id: "open_settings", label: "Settings", listed: true, defaults: &[chord(CMD, Key::Comma)] },
     Action { command: Command::OpenAppearance, id: "open_appearance", label: "Color Profiles & Appearance", listed: true, defaults: &[] },
+    Action { command: Command::OpenLanguageServers, id: "open_language_servers", label: "Language Servers", listed: true, defaults: &[] },
     Action { command: Command::KeyboardShortcuts, id: "keyboard_shortcuts", label: "Keyboard Shortcuts", listed: true, defaults: &[] },
     Action { command: Command::ReloadFeatures, id: "reload_features", label: "Reload Features", listed: true, defaults: &[] },
     Action { command: Command::RestartLanguageServer, id: "restart_language_server", label: "Restart Language Server", listed: true, defaults: &[] },

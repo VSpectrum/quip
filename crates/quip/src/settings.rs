@@ -3,11 +3,13 @@
 //! Settings live in `~/Library/Application Support/Quip/settings.toml`, or in the file named by
 //! the `QUIP_SETTINGS` environment variable.
 //!
-//! The overlay has three pages:
+//! The overlay has four pages:
 //! - **General**: word wrap, auto-closing braces/brackets/quotes, notebook dashed line separators
 //!   + subtle rule color picker, and file tree preferences.
 //! - **Appearance**: built-in Day & Night color profile presets, Day/Night quick toggle, and
 //!   user-saved custom color profiles (`[[profiles]]`).
+//! - **Language Servers**: local project LSP folder (`.lsp` by default), global LSP folder, and
+//!   optional per-language server binary/folder overrides (`[lsp]`).
 //! - **Keyboard Shortcuts**: searchable shortcut recorder with conflict warnings and defaults reset.
 
 use std::collections::BTreeMap;
@@ -52,6 +54,12 @@ pub struct Settings {
     pub reveal_active_file: bool,
     /// List dot-files in the file tree and in `Go to File`.
     pub show_hidden_files: bool,
+    /// Project-local LSP directory (resolved relative to the opened project folder).
+    pub local_lsp_dir: String,
+    /// Global LSP directory used when no folder is open or when a server is absent locally.
+    pub global_lsp_dir: String,
+    /// Optional per-language LSP executable or directory overrides keyed by feature id.
+    pub lsp_servers: BTreeMap<String, String>,
     pub keymap: Keymap,
 }
 
@@ -69,6 +77,9 @@ impl Default for Settings {
             tree_on_open_folder: true,
             reveal_active_file: true,
             show_hidden_files: false,
+            local_lsp_dir: quip_extensions::DEFAULT_LOCAL_LSP_DIR.to_string(),
+            global_lsp_dir: quip_extensions::DEFAULT_GLOBAL_LSP_DIR.to_string(),
+            lsp_servers: BTreeMap::new(),
             keymap: Keymap::default(),
         }
     }
@@ -80,6 +91,8 @@ struct SettingsFile {
     general: GeneralFile,
     #[serde(default)]
     appearance: AppearanceFile,
+    #[serde(default)]
+    lsp: LspFile,
     #[serde(default)]
     profiles: Vec<SavedColorProfile>,
     #[serde(default)]
@@ -129,6 +142,26 @@ impl Default for AppearanceFile {
             color_profile: d.color_profile,
             preferred_day_profile: d.preferred_day_profile,
             preferred_night_profile: d.preferred_night_profile,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct LspFile {
+    local_dir: String,
+    global_dir: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    servers: BTreeMap<String, String>,
+}
+
+impl Default for LspFile {
+    fn default() -> Self {
+        let d = Settings::default();
+        Self {
+            local_dir: d.local_lsp_dir,
+            global_dir: d.global_lsp_dir,
+            servers: BTreeMap::new(),
         }
     }
 }
@@ -239,6 +272,16 @@ impl Settings {
             },
             None => None,
         };
+        let lsp_servers = file
+            .lsp
+            .servers
+            .into_iter()
+            .filter_map(|(id, path)| {
+                let id = id.trim().to_string();
+                let path = path.trim().to_string();
+                (!id.is_empty() && !path.is_empty()).then_some((id, path))
+            })
+            .collect();
         let mut settings = Self {
             word_wrap: file.general.word_wrap,
             auto_close_braces: file.general.auto_close_braces,
@@ -251,6 +294,9 @@ impl Settings {
             tree_on_open_folder: file.general.show_file_tree_on_open_folder,
             reveal_active_file: file.general.reveal_active_file,
             show_hidden_files: file.general.show_hidden_files,
+            local_lsp_dir: file.lsp.local_dir,
+            global_lsp_dir: file.lsp.global_dir,
+            lsp_servers,
             keymap: Keymap::default(),
         };
         warnings.extend(
@@ -264,6 +310,15 @@ impl Settings {
     }
 
     pub fn to_toml(&self) -> String {
+        let servers = self
+            .lsp_servers
+            .iter()
+            .filter_map(|(id, path)| {
+                let id = id.trim();
+                let path = path.trim();
+                (!id.is_empty() && !path.is_empty()).then(|| (id.to_string(), path.to_string()))
+            })
+            .collect();
         let file = SettingsFile {
             general: GeneralFile {
                 word_wrap: self.word_wrap,
@@ -278,6 +333,11 @@ impl Settings {
                 color_profile: self.color_profile.clone(),
                 preferred_day_profile: self.preferred_day_profile.clone(),
                 preferred_night_profile: self.preferred_night_profile.clone(),
+            },
+            lsp: LspFile {
+                local_dir: self.local_lsp_dir.clone(),
+                global_dir: self.global_lsp_dir.clone(),
+                servers,
             },
             profiles: self.custom_profiles.clone(),
             shortcuts: self.keymap.overrides(),
@@ -315,7 +375,37 @@ impl Settings {
 pub enum SettingsPage {
     General,
     Appearance,
+    LanguageServers,
     Shortcuts,
+}
+
+/// File/folder picker request initiated from the Language Servers settings page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LspBrowseRequest {
+    LocalFolder,
+    GlobalFolder,
+    ServerExecutable { feature_id: String },
+}
+
+/// Live context passed into [`show`] for resolving language server status previews.
+pub struct LspSettingsContext<'a> {
+    pub host: &'a quip_extensions::FeatureHost,
+    pub project_folder: Option<&'a Path>,
+    pub python_interpreter: Option<&'a quip_extensions::PythonInterpreter>,
+}
+
+/// Result of rendering the Settings overlay for one frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SettingsOutput {
+    pub changed: bool,
+    pub lsp_changed: bool,
+}
+
+#[derive(Clone, Debug)]
+struct LspPreviewRow {
+    feature_id: String,
+    /// `(short_label, full_executable_path)` when resolved, or `None` when missing.
+    summary: Option<(String, String)>,
 }
 
 /// The Settings overlay's view state.
@@ -327,8 +417,11 @@ pub struct SettingsPanel {
     pub new_profile_name: String,
     /// The command and chord slot being recorded. `None` slot appends a new chord.
     pub recording: Option<(Command, Option<usize>)>,
+    pub pending_browse: Option<LspBrowseRequest>,
     message: Option<(String, bool)>,
     focus_filter: bool,
+    lsp_preview_dirty: bool,
+    lsp_previews: Vec<LspPreviewRow>,
 }
 
 impl Default for SettingsPanel {
@@ -339,8 +432,11 @@ impl Default for SettingsPanel {
             filter: String::new(),
             new_profile_name: String::new(),
             recording: None,
+            pending_browse: None,
             message: None,
             focus_filter: false,
+            lsp_preview_dirty: true,
+            lsp_previews: Vec::new(),
         }
     }
 }
@@ -352,12 +448,17 @@ impl SettingsPanel {
         self.recording = None;
         self.message = None;
         self.focus_filter = page == SettingsPage::Shortcuts;
+        self.lsp_preview_dirty = true;
     }
 
     pub fn close(&mut self) {
         self.open = false;
         self.recording = None;
         self.message = None;
+    }
+
+    pub fn invalidate_lsp_preview(&mut self) {
+        self.lsp_preview_dirty = true;
     }
 
     /// Applies a recorded key. Returns `true` if the keymap changed.
@@ -390,18 +491,19 @@ impl SettingsPanel {
     }
 }
 
-/// Draws the Settings overlay. Returns `true` if a setting changed and should be saved.
+/// Draws the Settings overlay.
 pub fn show(
     ui: &mut Ui,
     panel: &mut SettingsPanel,
     settings: &mut Settings,
     path: Option<&Path>,
+    lsp_ctx: &LspSettingsContext<'_>,
     colors: &EditorColors,
-) -> bool {
+) -> SettingsOutput {
     if !panel.open {
-        return false;
+        return SettingsOutput::default();
     }
-    let mut changed = false;
+    let mut output = SettingsOutput::default();
     let mut close = false;
     let size = Vec2::new(720.0, 500.0);
     egui::Area::new(Id::unique("quip-settings-panel"))
@@ -433,6 +535,7 @@ pub fn show(
                                         let title = match panel.page {
                                             SettingsPage::General => "General",
                                             SettingsPage::Appearance => "Appearance & Color Profiles",
+                                            SettingsPage::LanguageServers => "Language Servers",
                                             SettingsPage::Shortcuts => "Keyboard Shortcuts",
                                         };
                                         ui.label(RichText::new(title).size(16.0).color(colors.text));
@@ -449,17 +552,26 @@ pub fn show(
                                         });
                                     });
                                     ui.add_space(8.0);
-                                    changed |= match panel.page {
+                                    match panel.page {
                                         SettingsPage::General => {
-                                            general_page(ui, settings, path, colors)
+                                            output.changed |= general_page(ui, settings, path, colors);
                                         }
                                         SettingsPage::Appearance => {
-                                            appearance_page(ui, panel, settings, colors)
+                                            output.changed |=
+                                                appearance_page(ui, panel, settings, colors);
+                                        }
+                                        SettingsPage::LanguageServers => {
+                                            let lsp_changed = language_servers_page(
+                                                ui, panel, settings, lsp_ctx, colors,
+                                            );
+                                            output.changed |= lsp_changed;
+                                            output.lsp_changed |= lsp_changed;
                                         }
                                         SettingsPage::Shortcuts => {
-                                            shortcuts_page(ui, panel, settings, colors)
+                                            output.changed |=
+                                                shortcuts_page(ui, panel, settings, colors);
                                         }
-                                    };
+                                    }
                                 });
                         });
                     });
@@ -468,7 +580,7 @@ pub fn show(
     if close {
         panel.close();
     }
-    changed
+    output
 }
 
 fn nav(ui: &mut Ui, panel: &mut SettingsPanel, colors: &EditorColors, height: f32) {
@@ -491,6 +603,7 @@ fn nav(ui: &mut Ui, panel: &mut SettingsPanel, colors: &EditorColors, height: f3
                 for (page, label) in [
                     (SettingsPage::General, "General"),
                     (SettingsPage::Appearance, "Appearance"),
+                    (SettingsPage::LanguageServers, "Language Servers"),
                     (SettingsPage::Shortcuts, "Keyboard Shortcuts"),
                 ] {
                     let selected = panel.page == page;
@@ -1000,6 +1113,343 @@ fn section(ui: &mut Ui, title: &str, colors: &EditorColors) {
     ui.add_space(2.0);
 }
 
+fn language_servers_page(
+    ui: &mut Ui,
+    panel: &mut SettingsPanel,
+    settings: &mut Settings,
+    lsp_ctx: &LspSettingsContext<'_>,
+    colors: &EditorColors,
+) -> bool {
+    let mut changed = false;
+
+    Frame::NONE
+        .fill(colors.chrome)
+        .stroke(Stroke::new(1.0, colors.border))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let (mode_title, order_text) = match lsp_ctx.project_folder {
+                Some(folder) => {
+                    let name = folder
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| folder.display().to_string());
+                    (
+                        format!("Project folder open: {name}"),
+                        "Lookup order: 1. Project local folder → 2. Server override / Global folder → 3. Python venv → 4. PATH (last)",
+                    )
+                }
+                None => (
+                    "General text editor mode (no project folder open)".to_string(),
+                    "Lookup order: 1. Server override / Global folder → 2. Python venv → 3. PATH (last)",
+                ),
+            };
+            ui.label(RichText::new(mode_title).size(12.0).strong().color(colors.text));
+            ui.label(RichText::new(order_text).size(11.0).color(colors.muted));
+        });
+
+    ui.add_space(6.0);
+
+    ScrollArea::vertical()
+        .id_salt("quip-settings-lsp-scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            section(ui, "Project Local LSP Folder", colors);
+            ui.horizontal(|ui| {
+                let edit = ui.add(
+                    TextEdit::singleline(&mut settings.local_lsp_dir)
+                        .id_salt("quip-lsp-local-dir")
+                        .hint_text(quip_extensions::DEFAULT_LOCAL_LSP_DIR)
+                        .font(egui::FontId::monospace(12.0))
+                        .desired_width(340.0),
+                );
+                if edit.changed() {
+                    changed = true;
+                }
+                if ui
+                    .button("Browse…")
+                    .on_hover_text("Choose the project-local LSP directory")
+                    .clicked()
+                {
+                    panel.pending_browse = Some(LspBrowseRequest::LocalFolder);
+                }
+                if settings.local_lsp_dir != quip_extensions::DEFAULT_LOCAL_LSP_DIR
+                    && ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Default").size(11.5).color(colors.muted),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text("Reset to `.lsp`")
+                        .clicked()
+                {
+                    settings.local_lsp_dir = quip_extensions::DEFAULT_LOCAL_LSP_DIR.to_string();
+                    changed = true;
+                }
+            });
+            ui.label(
+                RichText::new(
+                    "Checked first when a folder is opened (relative to the project root, e.g. .lsp/pylsp or .lsp/bin/pylsp).",
+                )
+                .size(11.0)
+                .color(colors.muted),
+            );
+
+            ui.add_space(10.0);
+            section(ui, "Global LSP Folder", colors);
+            ui.horizontal(|ui| {
+                let edit = ui.add(
+                    TextEdit::singleline(&mut settings.global_lsp_dir)
+                        .id_salt("quip-lsp-global-dir")
+                        .hint_text(quip_extensions::DEFAULT_GLOBAL_LSP_DIR)
+                        .font(egui::FontId::monospace(12.0))
+                        .desired_width(340.0),
+                );
+                if edit.changed() {
+                    changed = true;
+                }
+                if ui
+                    .button("Browse…")
+                    .on_hover_text("Choose the global LSP directory")
+                    .clicked()
+                {
+                    panel.pending_browse = Some(LspBrowseRequest::GlobalFolder);
+                }
+                if settings.global_lsp_dir != quip_extensions::DEFAULT_GLOBAL_LSP_DIR
+                    && ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Default").size(11.5).color(colors.muted),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text("Reset to the default global LSP folder")
+                        .clicked()
+                {
+                    settings.global_lsp_dir = quip_extensions::DEFAULT_GLOBAL_LSP_DIR.to_string();
+                    changed = true;
+                }
+            });
+            ui.label(
+                RichText::new(
+                    "Used when no folder is open, or when a server is not found in the project's local LSP folder.",
+                )
+                .size(11.0)
+                .color(colors.muted),
+            );
+
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Language Server Paths")
+                        .size(12.0)
+                        .strong()
+                        .color(colors.text),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Refresh").size(11.5).color(colors.muted),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text("Re-scan language server locations on disk")
+                        .clicked()
+                    {
+                        panel.lsp_preview_dirty = true;
+                    }
+                });
+            });
+            ui.add_space(2.0);
+
+            if changed || panel.lsp_preview_dirty {
+                refresh_lsp_previews(panel, settings, lsp_ctx);
+            }
+
+            let mut overrides_changed = false;
+            for feature in lsp_ctx.host.features() {
+                let Some(lsp) = feature.manifest.lsp.as_ref() else {
+                    continue;
+                };
+                let feature_id = &feature.manifest.id;
+                let preview = panel
+                    .lsp_previews
+                    .iter()
+                    .find(|row| row.feature_id == *feature_id)
+                    .and_then(|row| row.summary.as_ref());
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(&feature.manifest.name)
+                            .size(12.5)
+                            .strong()
+                            .color(colors.text),
+                    );
+                    ui.label(
+                        RichText::new(&lsp.command)
+                            .size(11.5)
+                            .monospace()
+                            .color(colors.muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        match preview {
+                            Some((short, full)) => {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(short).size(11.0).color(colors.muted),
+                                    )
+                                    .sense(Sense::hover()),
+                                )
+                                .on_hover_text(full);
+                            }
+                            None => {
+                                ui.label(
+                                    RichText::new("Not found").size(11.0).color(colors.warning),
+                                );
+                            }
+                        }
+                    });
+                });
+
+                ui.horizontal(|ui| {
+                    let mut override_val = settings
+                        .lsp_servers
+                        .get(feature_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let edit = ui.add(
+                        TextEdit::singleline(&mut override_val)
+                            .id_salt(("quip-lsp-override", feature_id.as_str()))
+                            .hint_text(format!(
+                                "Optional path to {} executable or folder",
+                                lsp.command
+                            ))
+                            .font(egui::FontId::monospace(12.0))
+                            .desired_width(340.0),
+                    );
+                    if edit.changed() {
+                        if override_val.is_empty() {
+                            settings.lsp_servers.remove(feature_id);
+                        } else {
+                            settings.lsp_servers.insert(feature_id.clone(), override_val.clone());
+                        }
+                        overrides_changed = true;
+                    }
+                    if ui
+                        .button("Browse…")
+                        .on_hover_text(format!("Choose {} executable", lsp.command))
+                        .clicked()
+                    {
+                        panel.pending_browse = Some(LspBrowseRequest::ServerExecutable {
+                            feature_id: feature_id.clone(),
+                        });
+                    }
+                    if !override_val.is_empty()
+                        && ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Clear").size(11.5).color(colors.muted),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("Remove custom path override")
+                            .clicked()
+                    {
+                        settings.lsp_servers.remove(feature_id);
+                        overrides_changed = true;
+                    }
+                });
+                ui.add_space(6.0);
+            }
+
+            if overrides_changed {
+                changed = true;
+                panel.lsp_preview_dirty = true;
+                refresh_lsp_previews(panel, settings, lsp_ctx);
+            }
+        });
+
+    changed
+}
+
+fn refresh_lsp_previews(
+    panel: &mut SettingsPanel,
+    settings: &Settings,
+    lsp_ctx: &LspSettingsContext<'_>,
+) {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let path_env = std::env::var_os("PATH");
+    let mut rows = Vec::new();
+    for feature in lsp_ctx.host.features() {
+        let Some(lsp) = feature.manifest.lsp.as_ref() else {
+            continue;
+        };
+        let feature_id = &feature.manifest.id;
+        let bundled = if feature_id == "python" {
+            lsp_ctx
+                .python_interpreter
+                .and_then(|interp| interp.bundled_server(&lsp.command))
+        } else {
+            None
+        };
+        let resolve_ctx = quip_extensions::LspResolveContext {
+            project_folder: lsp_ctx.project_folder,
+            local_lsp_dir: &settings.local_lsp_dir,
+            override_path: settings.lsp_servers.get(feature_id).map(String::as_str),
+            global_lsp_dir: &settings.global_lsp_dir,
+            bundled_venv_server: bundled.as_deref(),
+            path_env: path_env.as_deref(),
+            home_dir: home.as_deref(),
+        };
+        let summary =
+            quip_extensions::resolve_lsp_command(feature_id, &lsp.command, &resolve_ctx).map(
+                |resolved| {
+                    let full = resolved.executable.display().to_string();
+                    let pretty = abbreviate_path(&resolved.executable, lsp_ctx.project_folder, home.as_deref());
+                    let short = format!("{} · {}", resolved.source.label(), tail_truncate(&pretty, 34));
+                    (short, full)
+                },
+            );
+        rows.push(LspPreviewRow {
+            feature_id: feature_id.clone(),
+            summary,
+        });
+    }
+    panel.lsp_previews = rows;
+    panel.lsp_preview_dirty = false;
+}
+
+pub fn abbreviate_path(path: &Path, project_folder: Option<&Path>, home: Option<&Path>) -> String {
+    if let Some(folder) = project_folder {
+        if let Ok(rel) = path.strip_prefix(folder) {
+            if !rel.as_os_str().is_empty() {
+                return rel.display().to_string();
+            }
+        }
+    }
+    if let Some(home) = home {
+        if let Ok(rel) = path.strip_prefix(home) {
+            if rel.as_os_str().is_empty() {
+                return "~".to_string();
+            }
+            return format!("~/{}", rel.display());
+        }
+    }
+    path.display().to_string()
+}
+
+fn tail_truncate(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let tail: String = text.chars().skip(count - max_chars.saturating_sub(1)).collect();
+    format!("…{tail}")
+}
+
 fn shortcuts_page(
     ui: &mut Ui,
     panel: &mut SettingsPanel,
@@ -1182,10 +1632,40 @@ mod tests {
         assert!(text.contains("word_wrap = false"));
         assert!(text.contains("auto_close_braces = true"));
         assert!(text.contains("line_separators = false"));
+        assert!(text.contains("local_dir = \".lsp\""));
+        assert!(text.contains("global_dir = \"~/Library/Application Support/Quip/lsp\""));
+        assert!(!text.contains("[lsp.servers]"));
         assert!(!text.contains("next_tab"));
         let (parsed, warnings) = Settings::from_toml(&text);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(parsed, settings);
+    }
+
+    #[test]
+    fn lsp_directories_and_server_overrides_round_trip() {
+        let mut settings = Settings::default();
+        settings.local_lsp_dir = ".tools/lsp".to_string();
+        settings.global_lsp_dir = "~/custom-lsps".to_string();
+        settings
+            .lsp_servers
+            .insert("python".to_string(), "~/venvs/pylsp/bin/pylsp".to_string());
+        settings.lsp_servers.insert("empty_ignored".to_string(), "   ".to_string());
+
+        let text = settings.to_toml();
+        assert!(text.contains("[lsp]"));
+        assert!(text.contains("[lsp.servers]"));
+        assert!(text.contains("python = \"~/venvs/pylsp/bin/pylsp\""));
+        assert!(!text.contains("empty_ignored"));
+
+        let (loaded, warnings) = Settings::from_toml(&text);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(loaded.local_lsp_dir, ".tools/lsp");
+        assert_eq!(loaded.global_lsp_dir, "~/custom-lsps");
+        assert_eq!(
+            loaded.lsp_servers.get("python").map(String::as_str),
+            Some("~/venvs/pylsp/bin/pylsp")
+        );
+        assert!(!loaded.lsp_servers.contains_key("empty_ignored"));
     }
 
     #[test]

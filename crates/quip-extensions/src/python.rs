@@ -44,15 +44,23 @@ impl PythonInterpreter {
         env
     }
 
+    /// Returns the path to `command` inside this virtual environment, when installed there.
+    pub fn bundled_server(&self, command: &str) -> Option<PathBuf> {
+        let root = self.environment.as_ref()?;
+        let bin_name = Path::new(command)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(command);
+        let bundled = root
+            .join(if cfg!(windows) { "Scripts" } else { "bin" })
+            .join(bin_name);
+        bundled.is_file().then_some(bundled)
+    }
+
     /// Prefer the copy of `command` installed inside the virtual environment.
     pub fn server_command(&self, command: &str, args: &[String]) -> (String, Vec<String>) {
-        if let Some(root) = &self.environment {
-            let bundled = root
-                .join(if cfg!(windows) { "Scripts" } else { "bin" })
-                .join(command);
-            if bundled.is_file() {
-                return (bundled.to_string_lossy().into_owned(), args.to_vec());
-            }
+        if let Some(bundled) = self.bundled_server(command) {
+            return (bundled.to_string_lossy().into_owned(), args.to_vec());
         }
         (command.to_string(), args.to_vec())
     }

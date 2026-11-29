@@ -25,7 +25,12 @@ use std::process::Command;
 use quip_core::{Diagnostic, DiagnosticOrigin, Severity};
 use serde::Deserialize;
 
+mod lsp;
 mod python;
+pub use lsp::{
+    expand_user_path, find_server_in_dir, format_lsp_not_found, resolve_lsp_command,
+    LspResolveContext, LspSource, ResolvedLsp, DEFAULT_GLOBAL_LSP_DIR, DEFAULT_LOCAL_LSP_DIR,
+};
 pub use python::{discover_pythons, interpreter_from_executable, language_server_settings, PythonInterpreter};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
