@@ -1,3 +1,8 @@
+//! Light ("Classic") and Dark ("Twilight") color palettes and `egui` style configuration.
+//!
+//! Automatically syncs with the macOS system appearance (or `egui::Theme`) and maps
+//! [`quip_syntax::HighlightKind`] tokens and diagnostic severities to editor colors.
+
 use egui::{
     Color32, CornerRadius, FontFamily, FontId, Margin, Stroke, Style, TextStyle, Theme, Visuals,
 };

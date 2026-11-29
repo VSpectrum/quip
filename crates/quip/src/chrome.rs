@@ -1,3 +1,14 @@
+//! Window chrome and overlay panels surrounding the central editor canvas:
+//! - **Tab bar** ([`tabs`]): Active tab selection, dirty indicators (`●`), and close buttons.
+//! - **Status bar** ([`status`]): Active language, clickable Python interpreter selector,
+//!   LSP connection status, caret `Ln, Col`, line ending (`LF`/`CRLF`/`CR`), and diagnostics.
+//! - **Command / File / Feature / Interpreter Palette** ([`palette`]): Fuzzy-filtered
+//!   modal overlay (`⌘⇧P`, `⌘T`).
+//! - **Find bar** ([`find_bar`] & [`FindState`]): Incremental substring search (`⌘F`, `⌘G`, `⌘⇧G`).
+//! - **Syntax Tree inspector** ([`syntax_tree`]): Bottom collapsible panel (`⌘⇧A`) showing
+//!   the Tree-sitter S-expression AST.
+//! - **Unsaved changes dialog** ([`unsaved`]) & **Empty state** ([`empty_state`]).
+
 use std::path::PathBuf;
 
 use quip_core::{Diagnostic, Document, Severity};

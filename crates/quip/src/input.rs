@@ -1,3 +1,10 @@
+//! Keyboard shortcut dispatch, focus routing, layer dismissal, and macOS text editing keys.
+//!
+//! Handles global application shortcuts (`⌘S`, `⌘O`, `⌘⇧O`, `⌘N`, `⌘W`, `⌘F`, `⌘G`, `⌘T`,
+//! `⌘B`, `⌘⇧A`, `⌘⇧P`), completion popup navigation (`⌃Space`, `↑`, `↓`, `Enter`, `Tab`),
+//! and standard macOS caret movement (`⌘←`/`⌘→` to line boundaries, `⌥←`/`⌥→` by word,
+//! `⌘↑`/`⌘↓` to document edges).
+
 use quip_core::Document;
 use egui::{Event, Key, Modifiers, Ui};
 

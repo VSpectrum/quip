@@ -1,3 +1,16 @@
+//! Top-level application state, tab lifecycle, language server orchestration,
+//! Python interpreter selection, and headless UI performance regression tests.
+//!
+//! [`QuipApp`] coordinates:
+//! - **Tabs & buffers**: Opening, creating, editing, saving, and closing documents.
+//! - **Feature & grammar binding**: Matching file extensions against loaded
+//!   [`FeatureHost`] manifests to bind syntax grammars, LSP servers, and linters.
+//! - **Incremental syntax updates**: Updating `tab.highlights` in-place via
+//!   [`SyntaxEngine::highlight_into`] and building S-expression trees when the
+//!   Syntax Tree panel (`⌘⇧A`) is open.
+//! - **Background services**: Polling stdio [`LspClient`] instances and background
+//!   linter threads without blocking the UI thread.
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -1,3 +1,15 @@
+//! Central text editor canvas, viewport line layout, gutter, caret, selection,
+//! diagnostic underlines, and completion popup.
+//!
+//! ## Performance Design
+//! - **Viewport-only rendering**: Only visible lines (`first..last`) within the
+//!   scroll clip rect are laid out into `egui::Galley`s each frame.
+//! - **$O(\log N)$ highlight lookup**: Uses binary search (`partition_point`) over
+//!   sorted [`HighlightSpan`] slices to locate spans intersecting each visible line.
+//! - **Zero idle CPU**: The caret blinks for 1.5 seconds after typing or cursor movement
+//!   (`now < view.solid_caret_until + 1.5`) and then stays solid without scheduling
+//!   further background repaints.
+
 use std::sync::Arc;
 
 use quip_core::{Diagnostic, Document, Severity};

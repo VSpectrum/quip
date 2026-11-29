@@ -1,3 +1,9 @@
+//! Workspace folder file scanner and collapsible sidebar file tree (`⌘B`).
+//!
+//! Skips hidden directories and build artifacts (`.git`, `target`, `node_modules`, `dist`, `build`),
+//! caps project file listings for fast fuzzy search in the `Go to File` palette (`⌘T`),
+//! and renders the hierarchical directory tree in the left sidebar.
+
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
