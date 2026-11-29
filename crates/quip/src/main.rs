@@ -57,7 +57,11 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1080.0, 720.0])
             .with_min_inner_size([680.0, 420.0])
             .with_title("Quip")
-            .with_app_id("dev.quip.editor"),
+            .with_app_id("dev.quip.editor")
+            // An empty icon tells eframe not to override the OS icon. Without this it
+            // replaces the Dock icon at runtime with egui's default, hiding the
+            // `Quip.icns` that cargo-bundle puts in the app bundle.
+            .with_icon(egui::IconData::default()),
         persist_window: true,
         ..Default::default()
     };

@@ -22,3 +22,13 @@ toml = "0.8"
 
 [dev-dependencies]
 egui_system_font_provider = "0.37"
+
+[package.metadata.bundle] 
+name = "Quip"
+identifier = "com.sonavi.quip"
+version = "0.1.0"
+icon = ["assets/Quip.icns"]
+resources = []
+copyright = "Copyright (c) 2026 Sonavi"
+category = "Utility"
+short_description = "Lightweight text editor"
