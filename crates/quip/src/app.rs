@@ -824,7 +824,13 @@ impl QuipApp {
             FocusTarget::Editor => {
                 let before = self.tabs.get(self.active).map(|tab| tab.doc.revision());
                 if let Some(tab) = self.tabs.get_mut(self.active) {
-                    input::edit_document(ui, &mut tab.doc, &mut tab.view, now);
+                    input::edit_document(
+                        ui,
+                        &mut tab.doc,
+                        &mut tab.view,
+                        self.settings.auto_close_braces,
+                        now,
+                    );
                 }
                 let after = self.tabs.get(self.active).map(|tab| tab.doc.revision());
                 if before != after && self.note.starts_with("Saved") {
@@ -885,6 +891,15 @@ impl QuipApp {
                     "Word wrap: on".to_string()
                 } else {
                     "Word wrap: off".to_string()
+                };
+                self.persist_settings();
+            }
+            Command::ToggleAutoCloseBraces => {
+                self.settings.auto_close_braces = !self.settings.auto_close_braces;
+                self.note = if self.settings.auto_close_braces {
+                    "Auto-close braces: on".to_string()
+                } else {
+                    "Auto-close braces: off".to_string()
                 };
                 self.persist_settings();
             }
@@ -2993,5 +3008,74 @@ mod tests {
             ctx.memory(|m| m.has_focus(Id::unique(EDITOR_ID))),
             "ArrowDown must keep keyboard focus locked on the editor"
         );
+    }
+
+    #[test]
+    fn auto_close_braces_works_end_to_end_and_toggles_in_settings() {
+        let ctx = egui::Context::default();
+        let mut app = QuipApp::blank();
+        configure_tab(&mut app, "rust", "");
+        assert!(
+            app.settings.auto_close_braces,
+            "auto-closing braces must be enabled by default"
+        );
+
+        let _ = ctx.run_ui(raw_input_at(0.0, Vec::new()), |ui| app.step(ui));
+
+        // Typing `fn main(` auto-closes `()`, overtyping `)` steps past it, and `{` + Enter expands block.
+        let _ = ctx.run_ui(
+            raw_input_at(
+                0.1,
+                vec![
+                    egui::Event::Text("fn main".to_string()),
+                    egui::Event::Text("(".to_string()),
+                ],
+            ),
+            |ui| app.step(ui),
+        );
+        assert_eq!(app.tabs[0].doc.text(), "fn main()");
+        assert_eq!(app.tabs[0].doc.caret(), 8);
+
+        let _ = ctx.run_ui(
+            raw_input_at(
+                0.2,
+                vec![
+                    egui::Event::Text(")".to_string()),
+                    egui::Event::Text(" ".to_string()),
+                    egui::Event::Text("{".to_string()),
+                ],
+            ),
+            |ui| app.step(ui),
+        );
+        assert_eq!(app.tabs[0].doc.text(), "fn main() {}");
+        assert_eq!(app.tabs[0].doc.caret(), 11);
+
+        let _ = ctx.run_ui(
+            key_input_at(0.3, egui::Key::Enter, egui::Modifiers::NONE, None),
+            |ui| app.step(ui),
+        );
+        assert_eq!(app.tabs[0].doc.text(), "fn main() {\n    \n}");
+        assert_eq!(app.tabs[0].doc.caret_line_col(), (1, 4));
+
+        // Quotes and brackets inside the block auto-close and backspace empty pairs cleanly.
+        let _ = ctx.run_ui(
+            raw_input_at(0.4, vec![egui::Event::Text("[".to_string())]),
+            |ui| app.step(ui),
+        );
+        assert_eq!(app.tabs[0].doc.text(), "fn main() {\n    []\n}");
+        let _ = ctx.run_ui(
+            key_input_at(0.5, egui::Key::Backspace, egui::Modifiers::NONE, None),
+            |ui| app.step(ui),
+        );
+        assert_eq!(app.tabs[0].doc.text(), "fn main() {\n    \n}");
+
+        // Toggle auto-closing braces off via Command and verify `{` inserts only `{`.
+        app.apply(Some(Command::ToggleAutoCloseBraces), 0.6);
+        assert!(!app.settings.auto_close_braces);
+        let _ = ctx.run_ui(
+            raw_input_at(0.7, vec![egui::Event::Text("{".to_string())]),
+            |ui| app.step(ui),
+        );
+        assert_eq!(app.tabs[0].doc.text(), "fn main() {\n    {\n}");
     }
 }

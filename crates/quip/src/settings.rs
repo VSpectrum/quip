@@ -4,8 +4,8 @@
 //! the `QUIP_SETTINGS` environment variable.
 //!
 //! The overlay has three pages:
-//! - **General**: word wrap, notebook dashed line separators + subtle rule color picker, and file
-//!   tree preferences.
+//! - **General**: word wrap, auto-closing braces/brackets/quotes, notebook dashed line separators
+//!   + subtle rule color picker, and file tree preferences.
 //! - **Appearance**: built-in Day & Night color profile presets, Day/Night quick toggle, and
 //!   user-saved custom color profiles (`[[profiles]]`).
 //! - **Keyboard Shortcuts**: searchable shortcut recorder with conflict warnings and defaults reset.
@@ -32,6 +32,8 @@ use crate::SETTINGS_FILTER_ID;
 pub struct Settings {
     /// Wrap long lines to the editor viewport width.
     pub word_wrap: bool,
+    /// Automatically insert matching closing braces, brackets, parentheses, and quotes.
+    pub auto_close_braces: bool,
     /// Draw subtle dashed horizontal notebook separators at logical newline boundaries.
     pub line_separators: bool,
     /// Custom color override for dashed line separators (`None` uses the active profile's default).
@@ -57,6 +59,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             word_wrap: false,
+            auto_close_braces: true,
             line_separators: false,
             line_separator_color: None,
             color_profile: BuiltinProfile::Auto.id().to_string(),
@@ -87,6 +90,7 @@ struct SettingsFile {
 #[serde(default)]
 struct GeneralFile {
     word_wrap: bool,
+    auto_close_braces: bool,
     line_separators: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     line_separator_color: Option<String>,
@@ -100,6 +104,7 @@ impl Default for GeneralFile {
         let d = Settings::default();
         Self {
             word_wrap: d.word_wrap,
+            auto_close_braces: d.auto_close_braces,
             line_separators: d.line_separators,
             line_separator_color: None,
             show_file_tree_on_open_folder: d.tree_on_open_folder,
@@ -236,6 +241,7 @@ impl Settings {
         };
         let mut settings = Self {
             word_wrap: file.general.word_wrap,
+            auto_close_braces: file.general.auto_close_braces,
             line_separators: file.general.line_separators,
             line_separator_color,
             color_profile: file.appearance.color_profile,
@@ -261,6 +267,7 @@ impl Settings {
         let file = SettingsFile {
             general: GeneralFile {
                 word_wrap: self.word_wrap,
+                auto_close_braces: self.auto_close_braces,
                 line_separators: self.line_separators,
                 line_separator_color: self.line_separator_color.map(format_hex_color),
                 show_file_tree_on_open_folder: self.tree_on_open_folder,
@@ -530,6 +537,15 @@ fn general_page(
             changed |= ui
                 .checkbox(&mut settings.word_wrap, "Word wrap")
                 .on_hover_text("Wrap long lines at the right edge of the editor")
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut settings.auto_close_braces,
+                    "Auto-close braces, brackets, and quotes",
+                )
+                .on_hover_text(
+                    "Automatically insert matching closing {}, [], (), \"\", '', and `` pairs, overtype closers, and wrap selections",
+                )
                 .changed();
             changed |= ui
                 .checkbox(
@@ -1160,9 +1176,11 @@ mod tests {
     #[test]
     fn defaults_round_trip_and_store_no_shortcut_overrides() {
         let settings = Settings::default();
+        assert!(settings.auto_close_braces);
         let text = settings.to_toml();
         assert!(text.contains("show_file_tree_on_open_folder = true"));
         assert!(text.contains("word_wrap = false"));
+        assert!(text.contains("auto_close_braces = true"));
         assert!(text.contains("line_separators = false"));
         assert!(!text.contains("next_tab"));
         let (parsed, warnings) = Settings::from_toml(&text);
@@ -1174,6 +1192,7 @@ mod tests {
     fn custom_settings_and_saved_profiles_round_trip_through_disk() {
         let mut settings = Settings::default();
         settings.word_wrap = true;
+        settings.auto_close_braces = false;
         settings.line_separators = true;
         settings.line_separator_color = Some(Color32::from_rgb(0xE0, 0xE4, 0xEC));
         settings.show_hidden_files = true;
@@ -1212,6 +1231,7 @@ mod tests {
         let text = "[general]\nshow_hidden_files = true\nline_separator_color = \"not-hex\"\n\n[shortcuts]\nnext_tab = [\"alt+L\", \"hyper+K\", \"K\"]\nnot_a_command = [\"cmd+K\"]\n";
         let (settings, warnings) = Settings::from_toml(text);
         assert!(settings.show_hidden_files);
+        assert!(settings.auto_close_braces);
         assert_eq!(settings.line_separator_color, None);
         assert_eq!(
             settings.keymap.chords(Command::NextTab),

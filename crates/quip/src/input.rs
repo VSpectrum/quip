@@ -28,6 +28,7 @@ pub enum Command {
     CollapseTree,
     ToggleSyntax,
     ToggleWordWrap,
+    ToggleAutoCloseBraces,
     ToggleLineSeparators,
     SelectColorProfile,
     ToggleDayNight,
@@ -101,7 +102,13 @@ pub fn dismiss_layers(
     false
 }
 
-pub fn edit_document(ui: &Ui, doc: &mut Document, view: &mut ViewState, now: f64) {
+pub fn edit_document(
+    ui: &Ui,
+    doc: &mut Document,
+    view: &mut ViewState,
+    auto_close_braces: bool,
+    now: f64,
+) {
     let input_mods = ui.input(|input| input.modifiers);
     let events = ui.input(|input| input.events.clone());
     let mut changed = false;
@@ -126,10 +133,20 @@ pub fn edit_document(ui: &Ui, doc: &mut Document, view: &mut ViewState, now: f64
                 }
             }
             Event::Text(text) if !input_mods.command && !input_mods.ctrl => {
-                doc.insert_at_caret(text);
-                changed = true;
-                if text.ends_with('.') || text.ends_with(':') {
-                    view.want_completion = true;
+                match doc.type_text(text, auto_close_braces) {
+                    quip_core::TypeOutcome::Edited => {
+                        changed = true;
+                        if text.ends_with('.') || text.ends_with(':') {
+                            view.want_completion = true;
+                        }
+                    }
+                    quip_core::TypeOutcome::Moved => {
+                        moved = true;
+                        if view.completion_open {
+                            view.completion_open = false;
+                            view.pending_epoch = 0;
+                        }
+                    }
                 }
             }
             Event::Key {
@@ -181,13 +198,13 @@ pub fn edit_document(ui: &Ui, doc: &mut Document, view: &mut ViewState, now: f64
                 }
 
                 if *key == Key::Backspace {
-                    doc.backspace();
+                    doc.backspace_with_auto_close(auto_close_braces);
                     changed = true;
                 } else if *key == Key::Delete {
                     doc.delete_forward();
                     changed = true;
                 } else if *key == Key::Enter {
-                    doc.insert_newline_keeping_indent();
+                    doc.insert_newline_with_auto_close(auto_close_braces);
                     changed = true;
                 } else if *key == Key::Tab {
                     doc.indent(mods.shift);

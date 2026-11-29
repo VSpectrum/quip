@@ -38,6 +38,64 @@ pub struct Diagnostic {
     pub origin: DiagnosticOrigin,
 }
 
+/// Result of typing text into a [`Document`] when auto-closing delimiters may apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypeOutcome {
+    /// Buffer contents were modified.
+    Edited,
+    /// Caret moved without modifying buffer contents (e.g. overtyping a closing delimiter).
+    Moved,
+}
+
+#[inline]
+fn matching_close(open: char) -> Option<char> {
+    match open {
+        '{' => Some('}'),
+        '[' => Some(']'),
+        '(' => Some(')'),
+        '"' => Some('"'),
+        '\'' => Some('\''),
+        '`' => Some('`'),
+        _ => None,
+    }
+}
+
+#[inline]
+fn auto_close_pair_str(open: char) -> Option<&'static str> {
+    match open {
+        '{' => Some("{}"),
+        '[' => Some("[]"),
+        '(' => Some("()"),
+        '"' => Some("\"\""),
+        '\'' => Some("''"),
+        '`' => Some("``"),
+        _ => None,
+    }
+}
+
+#[inline]
+fn is_closing_delimiter(ch: char) -> bool {
+    matches!(ch, '}' | ']' | ')' | '"' | '\'' | '`')
+}
+
+#[inline]
+fn is_quote_delimiter(ch: char) -> bool {
+    matches!(ch, '"' | '\'' | '`')
+}
+
+#[inline]
+fn is_auto_pair(open: char, close: char) -> bool {
+    matches!(
+        (open, close),
+        ('{', '}') | ('[', ']') | ('(', ')') | ('"', '"') | ('\'', '\'') | ('`', '`')
+    )
+}
+
+#[inline]
+fn is_bracket_pair(open: char, close: char) -> bool {
+    matches!((open, close), ('{', '}') | ('[', ']') | ('(', ')'))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineEnding {
     Lf,
@@ -503,12 +561,82 @@ impl Document {
         self.edit(start, end, text);
     }
 
+    /// Handles interactive typing of `text`. When `auto_close` is `true`, single-character
+    /// delimiter input wraps active selections, overtypes matching closing delimiters right
+    /// after the caret, and auto-inserts matching closing delimiters (`{}`, `[]`, `()`, `""`,
+    /// `''`, `` `` ``).
+    pub fn type_text(&mut self, text: &str, auto_close: bool) -> TypeOutcome {
+        if !auto_close {
+            self.insert_at_caret(text);
+            return TypeOutcome::Edited;
+        }
+        let mut chars = text.chars();
+        let Some(ch) = chars.next().filter(|_| chars.next().is_none()) else {
+            self.insert_at_caret(text);
+            return TypeOutcome::Edited;
+        };
+
+        if self.has_selection() {
+            if let Some(close) = matching_close(ch) {
+                let (start, end) = self.selection_range();
+                let selected = self.selected_text();
+                let mut wrapped =
+                    String::with_capacity(ch.len_utf8() + selected.len() + close.len_utf8());
+                wrapped.push(ch);
+                wrapped.push_str(&selected);
+                wrapped.push(close);
+                let (caret_after, anchor_after) = if self.anchor <= self.caret {
+                    (end + 1, start + 1)
+                } else {
+                    (start + 1, end + 1)
+                };
+                self.edit_inner(start, end, &wrapped, caret_after, anchor_after);
+                return TypeOutcome::Edited;
+            }
+            self.insert_at_caret(text);
+            return TypeOutcome::Edited;
+        }
+
+        let caret = self.caret;
+        if is_closing_delimiter(ch) && self.char_at(caret) == Some(ch) {
+            self.place(caret + 1, false);
+            return TypeOutcome::Moved;
+        }
+        if is_quote_delimiter(ch)
+            && caret >= 2
+            && self.char_at(caret - 1) == Some(ch)
+            && self.char_at(caret - 2) == Some(ch)
+        {
+            self.insert_at_caret(text);
+            return TypeOutcome::Edited;
+        }
+        if let Some(pair) = auto_close_pair_str(ch) {
+            self.edit_inner(caret, caret, pair, caret + 1, caret + 1);
+            return TypeOutcome::Edited;
+        }
+
+        self.insert_at_caret(text);
+        TypeOutcome::Edited
+    }
+
     pub fn edit(&mut self, start: usize, end: usize, insert: &str) {
         let mut start = start.min(self.len_chars());
         let mut end = end.min(self.len_chars());
         if start > end {
             std::mem::swap(&mut start, &mut end);
         }
+        let new_caret = start + insert.chars().count();
+        self.edit_inner(start, end, insert, new_caret, new_caret);
+    }
+
+    fn edit_inner(
+        &mut self,
+        start: usize,
+        end: usize,
+        insert: &str,
+        caret_after: usize,
+        anchor_after: usize,
+    ) {
         let caret_before = self.caret;
         let anchor_before = self.anchor;
         let max_columns_before = self.max_columns;
@@ -523,11 +651,11 @@ impl Document {
         if !insert.is_empty() {
             self.rope.insert(start, insert);
         }
-        let new_caret = start + insert.chars().count();
-        let new_end_line = self.rope.char_to_line(new_caret.min(self.rope.len_chars()));
+        let end_of_insert = (start + insert.chars().count()).min(self.rope.len_chars());
+        let new_end_line = self.rope.char_to_line(end_of_insert);
         self.note_columns(start_line, old_end_line, new_end_line);
-        self.caret = new_caret.min(self.len_chars());
-        self.anchor = self.caret;
+        self.caret = caret_after.min(self.len_chars());
+        self.anchor = anchor_after.min(self.len_chars());
         self.sticky_col = self.column_of(self.caret);
         self.push_history(HistoryEntry {
             start,
@@ -550,11 +678,26 @@ impl Document {
     }
 
     pub fn backspace(&mut self) {
+        self.backspace_with_auto_close(false);
+    }
+
+    /// Deletes backward, removing both characters of an empty delimiter pair (`{|}`) when
+    /// `auto_close` is `true` and there is no active selection.
+    pub fn backspace_with_auto_close(&mut self, auto_close: bool) {
         if self.has_selection() {
             let (start, end) = self.selection_range();
             self.edit(start, end, "");
         } else if self.caret > 0 {
-            self.edit(self.caret - 1, self.caret, "");
+            let caret = self.caret;
+            if auto_close {
+                if let (Some(open), Some(close)) = (self.char_at(caret - 1), self.char_at(caret)) {
+                    if is_auto_pair(open, close) {
+                        self.edit(caret - 1, caret + 1, "");
+                        return;
+                    }
+                }
+            }
+            self.edit(caret - 1, caret, "");
         }
     }
 
@@ -568,6 +711,43 @@ impl Document {
     }
 
     pub fn insert_newline_keeping_indent(&mut self) {
+        self.insert_newline_with_auto_close(false);
+    }
+
+    /// Inserts a newline preserving leading indentation, or expands an empty bracket pair
+    /// (`{|}`, `[|]`, `(|)`) into an indented block when `auto_close` is `true`.
+    pub fn insert_newline_with_auto_close(&mut self, auto_close: bool) {
+        if auto_close && !self.has_selection() && self.caret > 0 {
+            let caret = self.caret;
+            if let (Some(open), Some(close)) = (self.char_at(caret - 1), self.char_at(caret)) {
+                if is_bracket_pair(open, close) {
+                    let line = self.line_of(caret);
+                    let col = self.column_of(caret);
+                    let content = self.line(line);
+                    let indent: String = content
+                        .chars()
+                        .take(col)
+                        .take_while(|c| c.is_whitespace())
+                        .collect();
+                    let step = if !indent.is_empty() && indent.chars().all(|c| c == '\t') {
+                        "\t"
+                    } else {
+                        "    "
+                    };
+                    let mut inserted =
+                        String::with_capacity(1 + indent.len() + step.len() + 1 + indent.len());
+                    inserted.push('\n');
+                    inserted.push_str(&indent);
+                    inserted.push_str(step);
+                    let inner_chars = 1 + indent.chars().count() + step.chars().count();
+                    inserted.push('\n');
+                    inserted.push_str(&indent);
+                    let new_caret = caret + inner_chars;
+                    self.edit_inner(caret, caret, &inserted, new_caret, new_caret);
+                    return;
+                }
+            }
+        }
         let (start, _) = self.selection_range();
         let line = self.line_of(start);
         let col = self.column_of(start);
@@ -1403,6 +1583,131 @@ mod tests {
         doc2.insert_newline_keeping_indent();
         assert_eq!(doc2.text(), "\n    indented");
         assert_eq!(doc2.caret_line_col(), (1, 0));
+    }
+
+    #[test]
+    fn auto_close_pairs_overtype_and_backspace_empty_pair() {
+        for (open, close, expected) in [
+            ("{", "}", "{}"),
+            ("[", "]", "[]"),
+            ("(", ")", "()"),
+            ("\"", "\"", "\"\""),
+            ("'", "'", "''"),
+            ("`", "`", "``"),
+        ] {
+            let mut doc = Document::from_text("");
+            assert_eq!(doc.type_text(open, true), TypeOutcome::Edited);
+            assert_eq!(doc.text(), expected);
+            assert_eq!(doc.caret(), 1, "caret should sit inside {expected}");
+
+            // Typing the closing delimiter right before it skips over instead of duplicating.
+            let rev_before = doc.revision();
+            assert_eq!(doc.type_text(close, true), TypeOutcome::Moved);
+            assert_eq!(doc.text(), expected);
+            assert_eq!(doc.caret(), 2);
+            assert_eq!(doc.revision(), rev_before);
+
+            // Move back inside the empty pair and press Backspace to remove both delimiters.
+            doc.move_left(false);
+            assert_eq!(doc.caret(), 1);
+            doc.backspace_with_auto_close(true);
+            assert_eq!(doc.text(), "");
+            assert_eq!(doc.caret(), 0);
+
+            // Undo restores the empty pair with caret inside; second undo returns to empty.
+            assert!(doc.undo());
+            assert_eq!(doc.text(), expected);
+            assert_eq!(doc.caret(), 1);
+            assert!(doc.undo());
+            assert_eq!(doc.text(), "");
+            assert_eq!(doc.caret(), 0);
+        }
+    }
+
+    #[test]
+    fn auto_close_disabled_inserts_literal_characters() {
+        let mut doc = Document::from_text("");
+        assert_eq!(doc.type_text("{", false), TypeOutcome::Edited);
+        assert_eq!(doc.text(), "{");
+        assert_eq!(doc.caret(), 1);
+
+        doc.insert_at_caret("}");
+        doc.move_left(false);
+        assert_eq!(doc.caret(), 1);
+        doc.backspace_with_auto_close(false);
+        assert_eq!(doc.text(), "}");
+    }
+
+    #[test]
+    fn auto_close_wraps_selection_and_preserves_undo_redo() {
+        let mut doc = Document::from_text("let x = value;");
+        // Select "value" (chars 8..13) left-to-right.
+        doc.place(8, false);
+        doc.place(13, true);
+        assert_eq!(doc.selected_text(), "value");
+
+        assert_eq!(doc.type_text("(", true), TypeOutcome::Edited);
+        assert_eq!(doc.text(), "let x = (value);");
+        assert_eq!(doc.selected_text(), "value");
+        assert_eq!((doc.anchor(), doc.caret()), (9, 14));
+
+        // Wrapping again nests cleanly around the kept selection.
+        assert_eq!(doc.type_text("\"", true), TypeOutcome::Edited);
+        assert_eq!(doc.text(), "let x = (\"value\");");
+        assert_eq!(doc.selected_text(), "value");
+
+        // Undo unwraps one layer at a time while preserving the selection.
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "let x = (value);");
+        assert_eq!(doc.selected_text(), "value");
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "let x = value;");
+        assert_eq!(doc.selected_text(), "value");
+
+        assert!(doc.redo());
+        assert_eq!(doc.text(), "let x = (value);");
+        assert_eq!(doc.selected_text(), "value");
+    }
+
+    #[test]
+    fn auto_close_enter_expands_empty_bracket_block_and_leaves_quotes_inline() {
+        let mut doc = Document::from_text("    if ready ");
+        doc.place(doc.len_chars(), false);
+        doc.type_text("{", true);
+        assert_eq!(doc.text(), "    if ready {}");
+        assert_eq!(doc.caret(), 14);
+
+        doc.insert_newline_with_auto_close(true);
+        assert_eq!(doc.text(), "    if ready {\n        \n    }");
+        assert_eq!(doc.caret_line_col(), (1, 8));
+
+        doc.type_text("run", true);
+        doc.type_text("(", true);
+        doc.type_text(")", true);
+        doc.type_text(";", true);
+        assert_eq!(doc.text(), "    if ready {\n        run();\n    }");
+
+        // Quotes do not add extra block indentation on Enter.
+        let mut qdoc = Document::from_text("");
+        qdoc.type_text("\"", true);
+        qdoc.insert_newline_with_auto_close(true);
+        assert_eq!(qdoc.text(), "\"\n\"");
+        assert_eq!(qdoc.caret_line_col(), (1, 0));
+    }
+
+    #[test]
+    fn auto_close_triple_quotes_and_fences_type_naturally() {
+        let mut doc = Document::from_text("");
+        for _ in 0..3 {
+            doc.type_text("`", true);
+        }
+        assert_eq!(doc.text(), "```");
+        assert_eq!(doc.caret(), 3);
+        doc.insert_at_caret("rust\n");
+        for _ in 0..3 {
+            doc.type_text("`", true);
+        }
+        assert_eq!(doc.text(), "```rust\n```");
     }
 }
 

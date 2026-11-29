@@ -169,6 +169,7 @@ Press **`⌘,`** (or run **Settings** / **Keyboard Shortcuts** from the command 
 | ⌃G | Go to line (places cursor at end of line) |
 | ⌘, | Settings (General, Appearance & Color Profiles, Keyboard Shortcuts) |
 | ⌥Z | Toggle word wrap |
+| *(palette / settings)* | Toggle auto-closing braces, brackets & quotes (enabled by default) |
 | *(palette / settings)* | Toggle notebook dashed line separators |
 | *(palette / settings)* | Select color profile / Toggle Day & Night profile |
 | ⌘T or ⌘N | New blank tab (`Untitled`, no extension assumed) |

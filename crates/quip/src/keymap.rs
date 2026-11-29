@@ -180,6 +180,7 @@ pub const ACTIONS: &[Action] = &[
     Action { command: Command::FindNext, id: "find_next", label: "Find Next", listed: true, defaults: &[chord(CMD, Key::G)] },
     Action { command: Command::FindPrev, id: "find_previous", label: "Find Previous", listed: true, defaults: &[chord(CMD | SHIFT, Key::G)] },
     Action { command: Command::ToggleWordWrap, id: "toggle_word_wrap", label: "Toggle Word Wrap", listed: true, defaults: &[chord(ALT, Key::Z)] },
+    Action { command: Command::ToggleAutoCloseBraces, id: "toggle_auto_close_braces", label: "Toggle Auto-Closing Braces", listed: true, defaults: &[] },
     Action { command: Command::ToggleLineSeparators, id: "toggle_line_separators", label: "Toggle Notebook Line Separators", listed: true, defaults: &[] },
     Action { command: Command::SelectColorProfile, id: "select_color_profile", label: "Select Color Profile…", listed: true, defaults: &[] },
     Action { command: Command::ToggleDayNight, id: "toggle_day_night", label: "Toggle Day / Night Color Profile", listed: true, defaults: &[] },
