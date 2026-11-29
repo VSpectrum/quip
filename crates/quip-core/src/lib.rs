@@ -86,9 +86,16 @@ struct HistoryEntry {
     anchor_after: usize,
     generation_before: i32,
     generation_after: i32,
+    max_columns_before: usize,
+    widest_line_before: usize,
+    runner_up_before: usize,
+    max_columns_after: usize,
+    widest_line_after: usize,
+    runner_up_after: usize,
 }
 
 impl HistoryEntry {
+    #[allow(clippy::too_many_arguments)]
     fn try_merge(
         &mut self,
         start: usize,
@@ -97,6 +104,9 @@ impl HistoryEntry {
         generation_after: i32,
         caret_after: usize,
         anchor_after: usize,
+        max_columns_after: usize,
+        widest_line_after: usize,
+        runner_up_after: usize,
     ) -> bool {
         let insert_merge = deleted.is_empty()
             && self.deleted.is_empty()
@@ -107,7 +117,14 @@ impl HistoryEntry {
             && start == self.start + self.inserted.chars().count();
         if insert_merge {
             self.inserted.push_str(inserted);
-            self.finish_merge(generation_after, caret_after, anchor_after);
+            self.finish_merge(
+                generation_after,
+                caret_after,
+                anchor_after,
+                max_columns_after,
+                widest_line_after,
+                runner_up_after,
+            );
             return true;
         }
 
@@ -121,7 +138,14 @@ impl HistoryEntry {
         if backward {
             self.start = start;
             self.deleted.insert_str(0, deleted);
-            self.finish_merge(generation_after, caret_after, anchor_after);
+            self.finish_merge(
+                generation_after,
+                caret_after,
+                anchor_after,
+                max_columns_after,
+                widest_line_after,
+                runner_up_after,
+            );
             return true;
         }
 
@@ -134,17 +158,35 @@ impl HistoryEntry {
             && start == self.start;
         if forward {
             self.deleted.push_str(deleted);
-            self.finish_merge(generation_after, caret_after, anchor_after);
+            self.finish_merge(
+                generation_after,
+                caret_after,
+                anchor_after,
+                max_columns_after,
+                widest_line_after,
+                runner_up_after,
+            );
             return true;
         }
 
         false
     }
 
-    fn finish_merge(&mut self, generation_after: i32, caret_after: usize, anchor_after: usize) {
+    fn finish_merge(
+        &mut self,
+        generation_after: i32,
+        caret_after: usize,
+        anchor_after: usize,
+        max_columns_after: usize,
+        widest_line_after: usize,
+        runner_up_after: usize,
+    ) {
         self.generation_after = generation_after;
         self.caret_after = caret_after;
         self.anchor_after = anchor_after;
+        self.max_columns_after = max_columns_after;
+        self.widest_line_after = widest_line_after;
+        self.runner_up_after = runner_up_after;
     }
 }
 
@@ -165,6 +207,7 @@ pub struct Document {
     /// Widest line, in display columns. Maintained on each edit so typing does not scan the file.
     max_columns: usize,
     widest_line: usize,
+    runner_up_columns: usize,
 }
 
 impl Default for Document {
@@ -192,12 +235,13 @@ impl Document {
                 redo: Vec::new(),
                 max_columns,
                 widest_line,
+                runner_up_columns: 0,
             };
         }
         let line_ending = LineEnding::detect(text);
         let normalized = line_ending.normalize(text);
         let has_tabs = normalized.find('\t').is_some();
-        let (rope, max_columns, widest_byte) = if normalized.len() >= 500_000 {
+        let (rope, max_columns, widest_byte) = if normalized.len() >= 250_000 {
             build_parallel(&normalized, has_tabs)
         } else {
             let rope = Rope::from_str(&normalized);
@@ -225,6 +269,7 @@ impl Document {
             redo: Vec::new(),
             max_columns,
             widest_line,
+            runner_up_columns: 0,
         }
     }
 
@@ -393,6 +438,9 @@ impl Document {
         }
         let caret_before = self.caret;
         let anchor_before = self.anchor;
+        let max_columns_before = self.max_columns;
+        let widest_line_before = self.widest_line;
+        let runner_up_before = self.runner_up_columns;
         let start_line = self.rope.char_to_line(start);
         let old_end_line = self.rope.char_to_line(end);
         let deleted = self.rope.slice(start..end).to_string();
@@ -418,6 +466,12 @@ impl Document {
             anchor_after: self.anchor,
             generation_before: self.generation,
             generation_after: 0,
+            max_columns_before,
+            widest_line_before,
+            runner_up_before,
+            max_columns_after: self.max_columns,
+            widest_line_after: self.widest_line,
+            runner_up_after: self.runner_up_columns,
         });
         self.revision += 1;
     }
@@ -493,7 +547,9 @@ impl Document {
             return false;
         };
         self.apply_inverse(&entry);
-        self.recompute_columns();
+        self.max_columns = entry.max_columns_before;
+        self.widest_line = entry.widest_line_before;
+        self.runner_up_columns = entry.runner_up_before;
         self.caret = entry.caret_before;
         self.anchor = entry.anchor_before;
         self.sticky_col = self.column_of(self.caret);
@@ -508,7 +564,9 @@ impl Document {
             return false;
         };
         self.apply_forward(&entry);
-        self.recompute_columns();
+        self.max_columns = entry.max_columns_after;
+        self.widest_line = entry.widest_line_after;
+        self.runner_up_columns = entry.runner_up_after;
         self.caret = entry.caret_after;
         self.anchor = entry.anchor_after;
         self.sticky_col = self.column_of(self.caret);
@@ -688,6 +746,9 @@ impl Document {
                 entry.generation_after,
                 entry.caret_after,
                 entry.anchor_after,
+                entry.max_columns_after,
+                entry.widest_line_after,
+                entry.runner_up_after,
             ) {
                 return;
             }
@@ -722,40 +783,56 @@ impl Document {
             return;
         }
         if best >= self.max_columns {
+            if !inside {
+                self.runner_up_columns = self.max_columns;
+            }
             self.max_columns = best;
             self.widest_line = best_line;
             return;
         }
         if inside {
+            if self.runner_up_columns > 0 && best >= self.runner_up_columns {
+                self.max_columns = best;
+                self.widest_line = best_line;
+                return;
+            }
             self.recompute_columns();
         }
     }
 
     fn recompute_columns(&mut self) {
         let mut max = 0usize;
+        let mut runner_up = 0usize;
         let mut widest = 0usize;
         for (index, line) in self.rope.lines().enumerate() {
             if let Some(s) = line.as_str() {
                 let s = s.trim_end_matches(['\n', '\r']);
                 let bytes = s.as_bytes();
-                if bytes.len() <= max && (bytes.len() * 4 <= max || !bytes.contains(&b'\t')) {
+                if bytes.len() <= runner_up && (bytes.len() * 4 <= runner_up || !bytes.contains(&b'\t')) {
                     continue;
                 }
                 let width = display_columns(s, 4);
                 if width > max {
+                    runner_up = max;
                     max = width;
                     widest = index;
+                } else if width > runner_up {
+                    runner_up = width;
                 }
             } else {
                 let width = line_width(line);
                 if width > max {
+                    runner_up = max;
                     max = width;
                     widest = index;
+                } else if width > runner_up {
+                    runner_up = width;
                 }
             }
         }
         self.max_columns = max;
         self.widest_line = widest;
+        self.runner_up_columns = runner_up;
     }
 
     fn apply_inverse(&mut self, entry: &HistoryEntry) {
@@ -815,8 +892,8 @@ static WORKER_POOL: std::sync::OnceLock<Vec<WorkerHandle>> = std::sync::OnceLock
 
 fn worker_pool() -> &'static [WorkerHandle] {
     WORKER_POOL.get_or_init(|| {
-        let mut workers = Vec::with_capacity(3);
-        for _ in 0..3 {
+        let mut workers = Vec::with_capacity(7);
+        for _ in 0..7 {
             let (work_tx, work_rx) = std::sync::mpsc::sync_channel::<(String, bool)>(1);
             let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<(Rope, usize, usize)>(1);
             std::thread::spawn(move || {
@@ -839,10 +916,11 @@ fn worker_pool() -> &'static [WorkerHandle] {
 fn build_parallel(normalized: &str, has_tabs: bool) -> (Rope, usize, usize) {
     let workers = worker_pool();
     let len = normalized.len();
-    let mut splits = [0usize; 5];
-    splits[4] = len;
-    for k in 1..4 {
-        let target = (len * k) / 4;
+    let ways = if len >= 800_000 { 8 } else { 4 };
+    let mut splits = [0usize; 9];
+    splits[ways] = len;
+    for k in 1..ways {
+        let target = (len * k) / ways;
         let search_end = (target + 256).min(len);
         let start = normalized.floor_char_boundary(target);
         let end = normalized.floor_char_boundary(search_end);
@@ -851,7 +929,7 @@ fn build_parallel(normalized: &str, has_tabs: bool) -> (Rope, usize, usize) {
             .map_or(start, |rel| start + rel + 1);
     }
 
-    for k in 1..4 {
+    for k in 1..ways {
         let slice = &normalized[splits[k]..splits[k + 1]];
         let _ = workers[k - 1].tx.send((slice.to_string(), has_tabs));
     }
@@ -861,7 +939,7 @@ fn build_parallel(normalized: &str, has_tabs: bool) -> (Rope, usize, usize) {
     let is_ascii0 = rope.len_bytes() == rope.len_chars();
     let (mut max_columns, mut widest_byte) = columns_of_str(slice0, is_ascii0, has_tabs);
 
-    for k in 1..4 {
+    for k in 1..ways {
         if let Ok(rx) = workers[k - 1].rx.lock() {
             if let Ok((part_rope, part_max, part_widest)) = rx.recv() {
                 rope.append(part_rope);

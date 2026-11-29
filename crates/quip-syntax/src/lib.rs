@@ -69,6 +69,7 @@ struct CachedDoc {
     source: String,
     line_starts: Vec<usize>,
     tree: Tree,
+    tree_dirty: bool,
     spans: Vec<HighlightSpan>,
     sexp: Option<String>,
 }
@@ -143,7 +144,14 @@ impl SyntaxEngine {
             .lock()
             .map_err(|_| "syntax engine lock poisoned".to_string())?;
         ensure_cached(grammar, &mut state, source)?;
-        let doc = &mut state.cache[0];
+        let GrammarState { parser, cache, .. } = &mut *state;
+        let doc = &mut cache[0];
+        if doc.tree_dirty {
+            doc.tree = parser
+                .parse(&doc.source, Some(&doc.tree))
+                .ok_or_else(|| "parser returned no tree".to_string())?;
+            doc.tree_dirty = false;
+        }
         let has_error = doc.tree.root_node().has_error();
         let sexp = if let Some(sexp) = &doc.sexp {
             sexp.clone()
@@ -233,16 +241,46 @@ fn ensure_cached(grammar: &Grammar, state: &mut GrammarState, source: &str) -> R
             if best.is_none_or(|(_, best_unchanged, _, _, _)| unchanged > best_unchanged) {
                 best = Some((idx, unchanged, start, old_end, new_end));
             }
+            if edited <= 64 && unchanged + 64 >= doc.source.len().max(source.len()) {
+                break;
+            }
         }
     }
 
     if let Some((idx, _, start_byte, old_end_byte, new_end_byte)) = best {
+        let edited = (old_end_byte - start_byte) + (new_end_byte - start_byte);
+        if idx == 0 && state.cache[0].tree_dirty && edited <= 64 {
+            let GrammarState {
+                parser,
+                cursor,
+                cache,
+                scratch,
+            } = state;
+            cache[0].sexp = None;
+            if apply_incremental_edit(
+                grammar,
+                parser,
+                cursor,
+                scratch,
+                &mut cache[0],
+                source,
+                start_byte,
+                old_end_byte,
+                new_end_byte,
+            )
+            .is_ok()
+            {
+                return Ok(());
+            }
+        }
+
         let mut updated = if state.cache.len() >= CACHE_CAPACITY {
             let mut slot = state.cache.pop().unwrap();
             let src_idx = idx.min(state.cache.len() - 1);
             slot.source.clone_from(&state.cache[src_idx].source);
             slot.line_starts.clone_from(&state.cache[src_idx].line_starts);
             slot.tree = state.cache[src_idx].tree.clone();
+            slot.tree_dirty = state.cache[src_idx].tree_dirty;
             slot.spans.clone_from(&state.cache[src_idx].spans);
             slot.sexp = None;
             slot
@@ -296,6 +334,7 @@ fn ensure_cached(grammar: &Grammar, state: &mut GrammarState, source: &str) -> R
             source: source.to_string(),
             line_starts,
             tree,
+            tree_dirty: false,
             spans,
             sexp: None,
         },
@@ -334,30 +373,19 @@ fn apply_incremental_edit(
         old_end_position,
         new_end_position,
     });
+    doc.tree_dirty = true;
 
-    let new_tree = parser
-        .parse(new_source, Some(&doc.tree))
-        .ok_or_else(|| "parser returned no tree".to_string())?;
-
-    let mut min_byte = start_byte;
-    let mut max_byte = new_end_byte;
-    for range in doc.tree.changed_ranges(&new_tree) {
-        min_byte = min_byte.min(range.start_byte);
-        max_byte = max_byte.max(range.end_byte);
-    }
-
-    // Expand to surrounding lines to capture context around edited tokens.
     let min_line = doc
         .line_starts
-        .partition_point(|&b| b <= min_byte)
+        .partition_point(|&b| b <= start_byte)
         .saturating_sub(1);
     let max_line = doc
         .line_starts
-        .partition_point(|&b| b <= max_byte)
+        .partition_point(|&b| b <= new_end_byte)
         .saturating_sub(1);
-    min_byte = doc.line_starts[min_line.saturating_sub(2)];
-    max_byte = if max_line + 3 < doc.line_starts.len() {
-        doc.line_starts[max_line + 3]
+    let mut min_byte = doc.line_starts[min_line.saturating_sub(6)];
+    let mut max_byte = if max_line + 7 < doc.line_starts.len() {
+        doc.line_starts[max_line + 7]
     } else {
         new_source.len()
     };
@@ -385,16 +413,27 @@ fn apply_incremental_edit(
         last_span += 1;
     }
 
+    let window = &new_source[min_byte..max_byte];
+    let window_tree = parser
+        .parse(window, None)
+        .ok_or_else(|| "parser returned no tree".to_string())?;
+
     scratch.clear();
     extract_highlights(
         &grammar.query,
         &grammar.capture_kinds,
         cursor,
-        new_tree.root_node(),
-        new_source.as_bytes(),
-        Some(min_byte..max_byte),
+        window_tree.root_node(),
+        window.as_bytes(),
+        None,
         scratch,
     );
+    if min_byte > 0 {
+        for span in scratch.iter_mut() {
+            span.start_byte += min_byte;
+            span.end_byte += min_byte;
+        }
+    }
 
     if delta != 0 {
         for span in &mut doc.spans[last_span..] {
@@ -406,7 +445,6 @@ fn apply_incremental_edit(
     doc.spans.splice(first_span..last_span, scratch.iter().copied());
     doc.source
         .replace_range(start_byte..old_end_byte, &new_source[start_byte..new_end_byte]);
-    doc.tree = new_tree;
     Ok(())
 }
 

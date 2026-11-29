@@ -120,6 +120,9 @@ impl Tab {
 struct Project {
     root: Option<PathBuf>,
     files: Vec<PathBuf>,
+    choices: Vec<(String, PathBuf)>,
+    choices_root: Option<PathBuf>,
+    choices_count: usize,
     scanned_at: f64,
     expanded: HashSet<PathBuf>,
 }
@@ -129,6 +132,9 @@ impl Default for Project {
         Self {
             root: None,
             files: Vec::new(),
+            choices: Vec::new(),
+            choices_root: None,
+            choices_count: 0,
             scanned_at: 0.0,
             expanded: HashSet::new(),
         }
@@ -206,6 +212,7 @@ pub struct QuipApp {
     grammar_warnings: HashSet<String>,
     load_notes: Vec<String>,
     pythons: HashMap<PathBuf, PythonProject>,
+    last_title: String,
 }
 
 impl QuipApp {
@@ -255,6 +262,7 @@ impl QuipApp {
             grammar_warnings: HashSet::new(),
             load_notes,
             pythons: HashMap::new(),
+            last_title: String::new(),
         };
         let _ = &mut app.load_notes;
         app
@@ -1135,35 +1143,52 @@ impl QuipApp {
     fn refresh_files(&mut self, now: f64, force: bool) {
         let Some(root) = self.project.root.clone() else {
             self.project.files.clear();
+            self.project.choices.clear();
+            self.project.choices_root = None;
+            self.project.choices_count = 0;
             return;
         };
         if !force && now - self.project.scanned_at < 2.0 && !self.project.files.is_empty() {
             return;
         }
         self.project.files = crate::project::list_files(&root, 4_000);
+        self.project.choices.clear();
+        self.project.choices_root = None;
+        self.project.choices_count = 0;
         self.project.scanned_at = now;
     }
 
-    fn file_choices(&self) -> Vec<(String, PathBuf)> {
-        let mut choices = Vec::new();
-        let mut seen = HashSet::new();
+    fn ensure_file_choices(&mut self) {
+        let tab_paths: HashSet<PathBuf> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| tab.path.clone())
+            .collect();
+        if self.project.choices_root == self.project.root
+            && self.project.choices_count == self.project.files.len() + tab_paths.len()
+            && !self.project.choices.is_empty()
+        {
+            return;
+        }
+        let mut choices = Vec::with_capacity(tab_paths.len() + self.project.files.len());
+        let mut seen = HashSet::with_capacity(tab_paths.len());
         for tab in &self.tabs {
             if let Some(path) = &tab.path {
-                let label = self
-                    .project
-                    .root
-                    .as_ref()
-                    .and_then(|root| path.strip_prefix(root).ok())
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_else(|| path.display().to_string());
                 if seen.insert(path.clone()) {
+                    let label = self
+                        .project
+                        .root
+                        .as_ref()
+                        .and_then(|root| path.strip_prefix(root).ok())
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| path.display().to_string());
                     choices.push((label, path.clone()));
                 }
             }
         }
         if let Some(root) = &self.project.root {
             for path in &self.project.files {
-                if seen.insert(path.clone()) {
+                if !seen.contains(path) {
                     let label = path
                         .strip_prefix(root)
                         .map(|path| path.display().to_string())
@@ -1172,7 +1197,9 @@ impl QuipApp {
                 }
             }
         }
-        choices
+        self.project.choices = choices;
+        self.project.choices_root = self.project.root.clone();
+        self.project.choices_count = self.project.files.len() + seen.len();
     }
 
     fn feature_rows(&self) -> Vec<FeatureRow> {
@@ -1407,6 +1434,12 @@ impl eframe::App for QuipApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.step(ui);
+    }
+}
+
+impl QuipApp {
+    pub(crate) fn step(&mut self, ui: &mut egui::Ui) {
         self.sync_theme(ui.ctx());
         let now = ui.input(|input| input.time);
         let dropped: Vec<PathBuf> = ui.input(|input| {
@@ -1421,9 +1454,9 @@ impl eframe::App for QuipApp {
             self.open_path(path);
         }
 
-        self.pump(ui.ctx(), now);
         let command = self.handle_input(ui, now);
         self.apply(command, now);
+        self.pump(ui.ctx(), now);
 
         let colors = self.colors.clone();
         let tab_views: Vec<TabView<'_>> = self
@@ -1602,14 +1635,24 @@ impl eframe::App for QuipApp {
         }
 
         if self.palette.open {
-            let file_choices = self.file_choices();
-            let feature_rows = self.feature_rows();
-            let interpreter_rows = self.interpreter_rows();
+            if self.palette.mode == PaletteMode::Files {
+                self.ensure_file_choices();
+            }
+            let feature_rows = if self.palette.mode == PaletteMode::Features {
+                self.feature_rows()
+            } else {
+                Vec::new()
+            };
+            let interpreter_rows = if self.palette.mode == PaletteMode::Interpreters {
+                self.interpreter_rows()
+            } else {
+                Vec::new()
+            };
             let choice = chrome::palette(
                 ui,
                 &mut self.palette,
                 chrome::command_rows(),
-                &file_choices,
+                &self.project.choices,
                 &feature_rows,
                 &interpreter_rows,
                 &colors,
@@ -1637,9 +1680,11 @@ impl eframe::App for QuipApp {
                 }
             })
             .unwrap_or_else(|| "Quip".to_string());
-        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(title));
+        if title != self.last_title {
+            self.last_title = title.clone();
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
 
-        self.pump(ui.ctx(), now);
         self.run_dialog();
     }
 }
@@ -1661,4 +1706,219 @@ fn panel_frame(fill: egui::Color32, border: egui::Color32) -> Frame {
         .fill(fill)
         .stroke(Stroke::new(1.0, border))
         .inner_margin(Margin::symmetric(0, 4))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    const MAX_UI_CPU_PCT: f64 = 1.0;
+
+    fn generate_source(language: &str, bytes: usize) -> String {
+        let mut out = String::with_capacity(bytes + 128);
+        let mut index = 0usize;
+        while out.len() < bytes {
+            let chunk = match language {
+                "rust" => format!(
+                    "fn f{index}() {{\n    let value = \"{index}\";\n    println!(\"{{}}\", value);\n}}\n"
+                ),
+                "python" => format!(
+                    "def f{index}():\n    value = \"{index}\"\n    return value\n\n"
+                ),
+                _ => format!("line {index} the quick brown fox jumps over the lazy dog\n"),
+            };
+            out.push_str(&chunk);
+            index += 1;
+        }
+        out
+    }
+
+    fn configure_tab(app: &mut QuipApp, language: &str, source: &str) {
+        let mut tab = Tab::blank(1, Document::from_text(source), format!("test.{language}"));
+        match language {
+            "rust" => {
+                tab.language_id = "rust".to_string();
+                tab.language_name = "Rust".to_string();
+                tab.grammar_id = Some("rust".to_string());
+                tab.feature_id = Some("rust".to_string());
+            }
+            "python" => {
+                tab.language_id = "python".to_string();
+                tab.language_name = "Python".to_string();
+                tab.grammar_id = Some("python".to_string());
+                tab.feature_id = Some("python".to_string());
+            }
+            _ => {}
+        }
+        app.tabs = vec![tab];
+        app.active = 0;
+    }
+
+    fn raw_input_at(time: f64, events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1080.0, 720.0),
+            )),
+            time: Some(time),
+            events,
+            focused: true,
+            ..Default::default()
+        }
+    }
+
+    fn median(samples: &mut [u128]) -> u128 {
+        samples.sort_unstable();
+        samples[samples.len() / 2]
+    }
+
+    #[test]
+    fn idle_ui_does_not_schedule_continuous_repaints() {
+        let ctx = egui::Context::default();
+        let mut app = QuipApp::blank();
+        let source = generate_source("rust", 256_000);
+        configure_tab(&mut app, "rust", &source);
+
+        // Initial pass warms up fonts, theme, and focus at t = 0.0.
+        let _ = ctx.run_ui(raw_input_at(0.0, Vec::new()), |ui| app.step(ui));
+        // Advance past the 1.5s caret blink window (t = 10.0) so the editor is idle.
+        let _ = ctx.run_ui(raw_input_at(10.0, Vec::new()), |ui| app.step(ui));
+        let out = ctx.run_ui(raw_input_at(10.5, Vec::new()), |ui| app.step(ui));
+
+        let repaint_delay = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(Duration::MAX);
+
+        assert!(
+            repaint_delay > Duration::from_secs(60),
+            "Idle UI scheduled a repaint after {:?}; expected no background repaints when idle (0% idle CPU)",
+            repaint_delay
+        );
+    }
+
+    #[test]
+    fn ui_frames_and_typing_stay_under_one_percent_cpu() {
+        let ctx = egui::Context::default();
+        let mut app = QuipApp::blank();
+        // Warm up egui fonts & initial layout pass.
+        let _ = ctx.run_ui(raw_input_at(0.0, Vec::new()), |ui| app.step(ui));
+
+        for &bytes in &[4_000usize, 64_000, 256_000, 1_000_000] {
+            for &language in &["plain", "rust", "python"] {
+                let source = generate_source(language, bytes);
+                configure_tab(&mut app, language, &source);
+                app.tabs[0].doc.place(25, false);
+
+                // Warm up initial syntax highlight for this tab.
+                let _ = ctx.run_ui(raw_input_at(1.0, Vec::new()), |ui| app.step(ui));
+
+                // 1. Measure steady-state UI render frame.
+                let mut idle_frames = Vec::with_capacity(7);
+                for i in 0..7 {
+                    let input = raw_input_at(10.0 + i as f64 * 0.1, Vec::new());
+                    let started = Instant::now();
+                    let _ = ctx.run_ui(input, |ui| app.step(ui));
+                    idle_frames.push(started.elapsed().as_micros());
+                }
+                let idle_us = median(&mut idle_frames);
+                let idle_cpu = idle_us as f64 * 8.0 / 10_000.0;
+                assert!(
+                    idle_cpu < MAX_UI_CPU_PCT,
+                    "UI steady frame regression on {language} ({bytes} bytes): {idle_us} us ({idle_cpu:.2}% CPU >= {MAX_UI_CPU_PCT:.2}%)"
+                );
+
+                // 2. Measure interactive keystroke UI frame (input -> edit -> incremental tree-sitter -> viewport galley layout).
+                let mut key_frames = Vec::with_capacity(9);
+                for i in 0..9 {
+                    let events = vec![egui::Event::Text("x".to_string())];
+                    let input = raw_input_at(20.0 + i as f64 * 0.125, events);
+                    let started = Instant::now();
+                    let _ = ctx.run_ui(input, |ui| app.step(ui));
+                    key_frames.push(started.elapsed().as_micros());
+                }
+                let key_us = median(&mut key_frames);
+                let key_cpu = key_us as f64 * 8.0 / 10_000.0;
+                assert!(
+                    key_cpu < MAX_UI_CPU_PCT,
+                    "UI typing frame regression on {language} ({bytes} bytes): {key_us} us ({key_cpu:.2}% CPU >= {MAX_UI_CPU_PCT:.2}%)"
+                );
+
+                // 3. Measure interactive backspace UI frame.
+                let mut bs_frames = Vec::with_capacity(9);
+                for i in 0..9 {
+                    let events = vec![egui::Event::Key {
+                        key: egui::Key::Backspace,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }];
+                    let input = raw_input_at(30.0 + i as f64 * 0.125, events);
+                    let started = Instant::now();
+                    let _ = ctx.run_ui(input, |ui| app.step(ui));
+                    bs_frames.push(started.elapsed().as_micros());
+                }
+                let bs_us = median(&mut bs_frames);
+                let bs_cpu = bs_us as f64 * 8.0 / 10_000.0;
+                assert!(
+                    bs_cpu < MAX_UI_CPU_PCT,
+                    "UI backspace frame regression on {language} ({bytes} bytes): {bs_us} us ({bs_cpu:.2}% CPU >= {MAX_UI_CPU_PCT:.2}%)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ui_find_and_command_palette_stay_under_one_percent_cpu() {
+        let ctx = egui::Context::default();
+        let mut app = QuipApp::blank();
+        let source = generate_source("rust", 256_000);
+        configure_tab(&mut app, "rust", &source);
+        app.project.root = Some(PathBuf::from("/workspace"));
+        app.project.files = (0..4_000)
+            .map(|i| PathBuf::from(format!("/workspace/src/module_{i}/file_{i}.rs")))
+            .collect();
+        app.project.scanned_at = 100.0;
+
+        let _ = ctx.run_ui(raw_input_at(1.0, Vec::new()), |ui| app.step(ui));
+
+        // 1. Open Find bar with active query across 256 KB buffer.
+        app.find.open = true;
+        app.find.query = "println".to_string();
+        let mut find_frames = Vec::with_capacity(7);
+        for i in 0..7 {
+            let input = raw_input_at(50.0 + i as f64 * 0.1, Vec::new());
+            let started = Instant::now();
+            let _ = ctx.run_ui(input, |ui| app.step(ui));
+            find_frames.push(started.elapsed().as_micros());
+        }
+        let find_us = median(&mut find_frames);
+        let find_cpu = find_us as f64 * 8.0 / 10_000.0;
+        assert!(
+            find_cpu < MAX_UI_CPU_PCT,
+            "UI find bar frame regression: {find_us} us ({find_cpu:.2}% CPU >= {MAX_UI_CPU_PCT:.2}%)"
+        );
+        app.find.open = false;
+
+        // 2. Open Command Palette (Go to File) filtering 4,000 project files.
+        app.palette.open = true;
+        app.palette.mode = PaletteMode::Files;
+        app.palette.query = "file_199".to_string();
+        let mut palette_frames = Vec::with_capacity(7);
+        for i in 0..7 {
+            let input = raw_input_at(60.0 + i as f64 * 0.1, Vec::new());
+            let started = Instant::now();
+            let _ = ctx.run_ui(input, |ui| app.step(ui));
+            palette_frames.push(started.elapsed().as_micros());
+        }
+        let palette_us = median(&mut palette_frames);
+        let palette_cpu = palette_us as f64 * 8.0 / 10_000.0;
+        assert!(
+            palette_cpu < MAX_UI_CPU_PCT,
+            "UI file palette frame regression: {palette_us} us ({palette_cpu:.2}% CPU >= {MAX_UI_CPU_PCT:.2}%)"
+        );
+    }
 }

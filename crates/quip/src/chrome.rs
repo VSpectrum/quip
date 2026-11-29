@@ -531,11 +531,47 @@ fn filtered(
     features: &[FeatureRow],
     interpreters: &[InterpreterRow],
 ) -> Vec<Row> {
+    let needle = state.query.to_lowercase();
+    if state.mode == PaletteMode::Files {
+        if needle.is_empty() {
+            return files
+                .iter()
+                .take(80)
+                .map(|(label, path)| Row {
+                    title: label.clone(),
+                    detail: String::new(),
+                    shortcut: String::new(),
+                    choice: PaletteChoice::Open(path.clone()),
+                })
+                .collect();
+        }
+        let mut hits: Vec<(i32, usize, usize)> = Vec::new();
+        for (idx, (label, _)) in files.iter().enumerate() {
+            if let Some(s) = score_lower(label, &needle) {
+                hits.push((s, label.len(), idx));
+            }
+        }
+        hits.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        hits.truncate(80);
+        return hits
+            .into_iter()
+            .map(|(_, _, idx)| {
+                let (label, path) = &files[idx];
+                Row {
+                    title: label.clone(),
+                    detail: String::new(),
+                    shortcut: String::new(),
+                    choice: PaletteChoice::Open(path.clone()),
+                }
+            })
+            .collect();
+    }
+
     let mut rows = Vec::new();
     match state.mode {
         PaletteMode::Commands => {
             for command in commands {
-                if let Some(score) = score(command.label, &state.query) {
+                if let Some(score) = score_lower(command.label, &needle) {
                     rows.push((
                         score,
                         Row {
@@ -548,24 +584,10 @@ fn filtered(
                 }
             }
         }
-        PaletteMode::Files => {
-            for (label, path) in files {
-                if let Some(score) = score(label, &state.query) {
-                    rows.push((
-                        score,
-                        Row {
-                            title: label.clone(),
-                            detail: String::new(),
-                            shortcut: String::new(),
-                            choice: PaletteChoice::Open(path.clone()),
-                        },
-                    ));
-                }
-            }
-        }
+        PaletteMode::Files => {}
         PaletteMode::Features => {
             for feature in features {
-                if let Some(score) = score(&feature.name, &state.query) {
+                if let Some(score) = score_lower(&feature.name, &needle) {
                     rows.push((
                         score,
                         Row {
@@ -580,7 +602,7 @@ fn filtered(
         }
         PaletteMode::Interpreters => {
             for interpreter in interpreters {
-                if let Some(score) = score(&interpreter.label, &state.query) {
+                if let Some(score) = score_lower(&interpreter.label, &needle) {
                     rows.push((
                         score,
                         Row {
@@ -599,23 +621,73 @@ fn filtered(
     rows.into_iter().map(|(_, row)| row).collect()
 }
 
-fn score(haystack: &str, query: &str) -> Option<i32> {
-    if query.is_empty() {
+fn score_lower(haystack: &str, needle: &str) -> Option<i32> {
+    if needle.is_empty() {
         return Some(10);
     }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle.as_bytes();
+        if nb.len() > hb.len() || !subsequence_ascii_ci(hb, nb) {
+            return None;
+        }
+        if hb.len() == nb.len() && hb.eq_ignore_ascii_case(nb) {
+            return Some(0);
+        }
+        if hb[..nb.len()].eq_ignore_ascii_case(nb) {
+            return Some(1);
+        }
+        if contains_ascii_ci(hb, nb) {
+            return Some(2);
+        }
+        return Some(3);
+    }
     let hay = haystack.to_lowercase();
-    let needle = query.to_lowercase();
     if hay == needle {
         Some(0)
-    } else if hay.starts_with(&needle) {
+    } else if hay.starts_with(needle) {
         Some(1)
-    } else if hay.contains(&needle) {
+    } else if hay.contains(needle) {
         Some(2)
-    } else if subsequence(&hay, &needle) {
+    } else if subsequence(&hay, needle) {
         Some(3)
     } else {
         None
     }
+}
+
+fn subsequence_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    let mut h_idx = 0usize;
+    for &nb in needle {
+        let mut found = false;
+        while h_idx < haystack.len() {
+            let hb = haystack[h_idx].to_ascii_lowercase();
+            h_idx += 1;
+            if hb == nb {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    let first = needle[0];
+    let end = haystack.len() - needle.len();
+    let mut i = 0usize;
+    while i <= end {
+        if haystack[i].to_ascii_lowercase() == first
+            && haystack[i..i + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn subsequence(haystack: &str, needle: &str) -> bool {
