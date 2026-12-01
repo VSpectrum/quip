@@ -19,6 +19,8 @@
 //!   Command Palette (`⌘⇧P`) (`quip-project`).
 //! - **Settings & remappable shortcuts**: Persistent `settings.toml` and interactive Settings
 //!   panel (`⌘,`) with live shortcut recording, conflict detection, and defaults restoration.
+//! - **CLI & Finder open**: `quip path…` opens files or folders; the bundled `.app` accepts
+//!   Finder **Open With** / double-click via macOS Apple Events.
 
 use std::path::PathBuf;
 
@@ -27,6 +29,7 @@ mod chrome;
 mod editor;
 mod input;
 mod keymap;
+mod macos_open;
 mod project;
 mod settings;
 mod theme;
@@ -46,11 +49,20 @@ fn main() -> eframe::Result<()> {
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .try_init();
 
-    let startup_paths: Vec<PathBuf> = std::env::args_os()
-        .skip(1)
-        .filter(|arg| !arg.to_string_lossy().starts_with('-'))
-        .map(PathBuf::from)
-        .collect();
+    let startup_paths = match parse_args() {
+        Args::Help => {
+            print_help();
+            return Ok(());
+        }
+        Args::Version => {
+            println!("quip {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Args::Open(paths) => paths,
+    };
+
+    // Catch Finder "Open With" / double-click before the event loop runs.
+    macos_open::install();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -71,4 +83,66 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(app::QuipApp::new(cc, startup_paths)))),
     )
+}
+
+enum Args {
+    Help,
+    Version,
+    Open(Vec<PathBuf>),
+}
+
+fn parse_args() -> Args {
+    let mut paths = Vec::new();
+    let mut saw_separator = false;
+
+    for arg in std::env::args_os().skip(1) {
+        if !saw_separator {
+            let text = arg.to_string_lossy();
+            match text.as_ref() {
+                "-h" | "--help" => return Args::Help,
+                "-V" | "--version" => return Args::Version,
+                "--" => {
+                    saw_separator = true;
+                    continue;
+                }
+                flag if flag.starts_with('-') => {
+                    // Ignore unknown flags so future eframe/wgpu args do not
+                    // get treated as file paths.
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        paths.push(PathBuf::from(arg));
+    }
+
+    Args::Open(paths)
+}
+
+fn print_help() {
+    println!(
+        "\
+Quip — a quiet code editor for macOS
+
+Usage:
+  quip [options] [path…]
+
+Paths:
+  file        Open each file in a tab
+  directory   Open as the workspace folder (shows the file tree)
+
+Options:
+  -h, --help       Show this help
+  -V, --version    Show version
+
+Examples:
+  quip README.md
+  quip src/main.rs src/lib.rs
+  quip .
+  quip /path/to/project notes.txt
+
+Finder:
+  After installing Quip.app, use Open With → Quip on .txt, .log, source
+  files, and other text documents."
+    );
 }

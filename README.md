@@ -55,12 +55,40 @@ cargo run -p quip
 # Run with optimized release performance (recommended for daily use)
 cargo run --release -p quip
 
-# Open a project folder directly with the left-hand file tree visible
-cargo run --release -p quip -- .
+# Open files or a project folder from the command line
+cargo run --release -p quip -- README.md
+cargo run --release -p quip -- src/main.rs notes.txt
+cargo run --release -p quip -- .          # folder → left-hand file tree
 
 # Run with debug logging enabled for LSP traffic and feature loading
 RUST_LOG=debug cargo run --release -p quip
 ```
+
+### Install CLI (`quip` on your PATH)
+```bash
+# Puts `~/.cargo/bin/quip` on PATH (ensure ~/.cargo/bin is in your PATH)
+cargo install --path crates/quip
+
+# Then open anything from a terminal
+quip README.md
+quip .
+quip src/main.rs crates/quip/src/app.rs
+quip --help
+```
+
+### Install the macOS App (Finder **Open With**)
+```bash
+# From the workspace root (icon + document-type paths resolve from here)
+cargo bundle --release -p quip
+
+# Install into Applications
+cp -R target/release/bundle/osx/Quip.app /Applications/
+
+# Refresh Launch Services so Finder picks up Quip in Open With menus
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/Quip.app
+```
+
+After that, in Finder: right-click a `.txt`, `.log`, `.rs`, `.py`, or other text/source file → **Open With → Quip**. Quip is registered as an *alternate* editor (it will not steal default associations from TextEdit or Xcode). You can also drag files onto the Quip Dock icon, or run `open -a Quip path/to/file`.
 
 ### Build & Unit Tests
 ```bash
@@ -94,6 +122,9 @@ cargo run --release -p quip-bench
 ├── Cargo.toml                         # Workspace root manifest (members, edition, rust-version)
 ├── Cargo.lock                         # Locked dependency graph
 ├── README.md                          # Architecture, usage, file structure, and benchmark docs
+├── assets/
+│   ├── Quip.icns                      # macOS app icon for cargo-bundle
+│   └── InfoPlist-document-types.xml   # Finder Open With document types (merged into Info.plist)
 ├── features/                          # Built-in / example user-editable feature manifests
 │   ├── python/
 │   │   └── quip.toml                  # Python language, grammar ("python"), and pylsp config
@@ -133,7 +164,8 @@ cargo run --release -p quip-bench
     ├── quip/                          # Native macOS GUI editor application
     │   ├── Cargo.toml
     │   └── src/
-    │       ├── main.rs                # Binary entry point, CLI path args, eframe window options
+    │       ├── main.rs                # Binary entry point, CLI path args / --help, eframe window options
+    │       ├── macos_open.rs          # Finder Open With / Apple Event file delivery (cold + warm)
     │       ├── app.rs                 # QuipApp state, multi-tab management, debounced LSP sync,
     │       │                          # Python interpreter switching, file dialogs, and headless
     │       │                          # egui UI performance regression tests

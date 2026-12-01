@@ -268,7 +268,12 @@ impl QuipApp {
                 app.note.push_str(&warning);
             }
         }
+        // Warm Finder "Open With" handler + wake-on-open while Quip is already running.
+        crate::macos_open::set_ctx(cc.egui_ctx.clone());
         for path in startup_paths {
+            app.open_path(path);
+        }
+        for path in crate::macos_open::take_opened_files() {
             app.open_path(path);
         }
         app.sync_theme(&cc.egui_ctx);
@@ -2169,6 +2174,9 @@ impl QuipApp {
                 .collect()
         });
         for path in dropped {
+            self.open_path(path);
+        }
+        for path in crate::macos_open::take_opened_files() {
             self.open_path(path);
         }
 
