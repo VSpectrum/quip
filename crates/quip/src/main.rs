@@ -1,7 +1,7 @@
 //! Entry point for the Quip macOS code editor binary (`quip`).
 //!
-//! Configures `env_logger` and launches the native `eframe` / `egui` viewport
-//! hosting [`app::QuipApp`].
+//! Configures `env_logger` and launches the native `eframe` / `egui` host
+//! ([`app::QuipHost`]) with a root window and optional extra windows.
 //!
 //! ## Core Features
 //! - **Multi-tab text editing**: Rope-backed buffers (`quip-core`) with undo/redo,
@@ -25,6 +25,7 @@
 use std::path::PathBuf;
 
 mod app;
+mod backup;
 mod chrome;
 mod editor;
 mod input;
@@ -81,7 +82,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Quip",
         options,
-        Box::new(move |cc| Ok(Box::new(app::QuipApp::new(cc, startup_paths)))),
+        Box::new(move |cc| Ok(Box::new(app::QuipHost::new(cc, startup_paths)))),
     )
 }
 

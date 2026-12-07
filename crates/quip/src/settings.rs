@@ -1683,7 +1683,7 @@ mod tests {
         settings
             .keymap
             .assign(Command::NextTab, Some(0), Chord::parse("ctrl+Tab").unwrap());
-        settings.keymap.remove(Command::NewTab, 1);
+        settings.keymap.remove(Command::NewWindow, 0);
 
         let path = std::env::temp_dir()
             .join(format!("quip-settings-test-{}/settings.toml", std::process::id()));

@@ -1177,6 +1177,44 @@ pub fn unsaved(ui: &mut Ui, filename: &str, colors: &EditorColors) -> Option<Pro
     action
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewWindowChoice {
+    SameWorkspace,
+    BlankWorkspace,
+    Cancel,
+}
+
+/// Modal asking whether a new window should reuse the current workspace or start blank.
+pub fn new_window(ui: &mut Ui, colors: &EditorColors) -> Option<NewWindowChoice> {
+    let mut action = None;
+    egui::Window::new("New Window")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ui.ctx(), |ui| {
+            ui.label(
+                RichText::new("Open a new window with the same workspace, or start blank.")
+                    .color(colors.text),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button("Same Workspace").clicked() {
+                    action = Some(NewWindowChoice::SameWorkspace);
+                }
+                if ui.button("Blank Workspace").clicked() {
+                    action = Some(NewWindowChoice::BlankWorkspace);
+                }
+                if ui.button("Cancel").clicked() {
+                    action = Some(NewWindowChoice::Cancel);
+                }
+            });
+        });
+    if ui.input(|input| input.key_pressed(Key::Escape)) {
+        action = Some(NewWindowChoice::Cancel);
+    }
+    action
+}
+
 pub fn empty_state(ui: &mut Ui, keymap: &Keymap, colors: &EditorColors) {
     ui.vertical_centered(|ui| {
         ui.add_space(ui.available_height() * 0.38);
@@ -1189,6 +1227,7 @@ pub fn empty_state(ui: &mut Ui, keymap: &Keymap, colors: &EditorColors) {
             (Command::OpenFile, "open"),
             (Command::OpenFolder, "folder"),
             (Command::NewTab, "new tab"),
+            (Command::NewWindow, "new window"),
             (Command::CommandPalette, "commands"),
             (Command::OpenSettings, "settings"),
         ] {

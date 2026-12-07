@@ -1,6 +1,6 @@
 //! Keyboard shortcut dispatch, focus routing, layer dismissal, and macOS text editing keys.
 //!
-//! Global application shortcuts (`⌘S`, `⌘O`, `⌘⇧O`, `⌘T`, `⌘W`, `⌥A`, `⌥D`, `⌘F`, `⌘G`, `⌘P`,
+//! Global application shortcuts (`⌘S`, `⌘O`, `⌘⇧O`, `⌘T`, `⌘N`, `⌘W`, `⌥A`, `⌥D`, `⌘F`, `⌘G`, `⌘P`,
 //! `⌘B`, `⌘⇧A`, `⌘⇧P`, `⌘,`) are remappable and resolved through [`crate::keymap::Keymap`].
 //! This module handles the fixed editing keys: completion popup navigation (`⌃Space`, `↑`, `↓`,
 //! `Enter`, `Tab`) and standard macOS caret movement (`⌘←`/`⌘→` to line boundaries, `⌥←`/`⌥→`
@@ -19,6 +19,7 @@ pub enum Command {
     OpenFolder,
     CloseFolder,
     NewTab,
+    NewWindow,
     CloseTab,
     NextTab,
     PrevTab,

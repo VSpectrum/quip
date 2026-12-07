@@ -119,6 +119,15 @@ impl Document {
         self.clean_generation = self.generation;
     }
 
+    /// Marks the buffer dirty without changing text or revision (e.g. restored untitled backups).
+    pub fn mark_dirty(&mut self) {
+        if self.is_dirty() {
+            return;
+        }
+        self.generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1);
+    }
+
     pub fn len_chars(&self) -> usize {
         self.rope.len_chars()
     }

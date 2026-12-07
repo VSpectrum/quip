@@ -27,8 +27,10 @@ use quip_lsp::{CompletionEntry, LocationTarget, LspClient, LspLaunch, LspStatus}
 use quip_syntax::{SyntaxEngine, SyntaxTree};
 use egui::{Frame, Id, Margin, Panel, Stroke};
 
+use crate::backup::{self, BackupEntry, BackupIndex};
 use crate::chrome::{
-    self, FeatureRow, FindState, InterpreterRow, Palette, PaletteChoice, PaletteMode, PromptAction, TabView,
+    self, FeatureRow, FindState, InterpreterRow, NewWindowChoice, Palette, PaletteChoice, PaletteMode,
+    PromptAction, TabView,
 };
 use crate::editor::{self, FindHit, ViewState};
 use crate::input::{self, Command, FocusTarget};
@@ -48,6 +50,7 @@ const WELCOME: &str = r#"fn main() {
     // ⌘P      go to file
     // ⌘⇧O     open folder
     // ⌘T      new tab
+    // ⌘N      new window
     // ⌘,      settings & hotkeys
     // ⌘F      find
     // ⌘S      save
@@ -83,6 +86,12 @@ struct Tab {
     sent_revision: u64,
     change_at: Option<f64>,
     needs_did_save: bool,
+    /// Stable id under `<backup_root>/.tmp-quip/` for unnamed tabs.
+    backup_id: Option<String>,
+    /// Document revision last written to the unnamed backup.
+    last_backed_revision: Option<u64>,
+    /// Absolute time when an unnamed backup write is due (`None` if idle).
+    backup_due_at: Option<f64>,
     view: ViewState,
 }
 
@@ -112,8 +121,15 @@ impl Tab {
             sent_revision: 0,
             change_at: None,
             needs_did_save: false,
+            backup_id: None,
+            last_backed_revision: None,
+            backup_due_at: None,
             view: ViewState::default(),
         }
+    }
+
+    fn should_backup(&self) -> bool {
+        self.path.is_none() && (!self.welcome || self.doc.is_dirty())
     }
 
     fn welcome(id: u64) -> Self {
@@ -223,6 +239,14 @@ enum Dialog {
     SaveAs { index: usize, close_after: bool },
     PickPython,
     BrowseLsp(LspBrowseRequest),
+    NewWindow,
+}
+
+/// How a newly spawned window should initialize its workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpawnWindow {
+    SameWorkspace,
+    BlankWorkspace,
 }
 
 pub struct QuipApp {
@@ -233,6 +257,8 @@ pub struct QuipApp {
     active: usize,
     next_tab_id: u64,
     project: Project,
+    /// Parent of the first file opened at launch when no folder is open.
+    launch_file_dir: Option<PathBuf>,
     sidebar: bool,
     syntax_open: bool,
     palette: Palette,
@@ -244,6 +270,8 @@ pub struct QuipApp {
     find_doc_revision: u64,
     prompt: Option<Prompt>,
     dialog: Option<Dialog>,
+    /// Filled when the user confirms New Window; drained by [`QuipHost`].
+    pub(crate) spawn_window: Option<SpawnWindow>,
     note: String,
     colors: EditorColors,
     last_system_theme: egui::Theme,
@@ -270,14 +298,54 @@ impl QuipApp {
         }
         // Warm Finder "Open With" handler + wake-on-open while Quip is already running.
         crate::macos_open::set_ctx(cc.egui_ctx.clone());
-        for path in startup_paths {
-            app.open_path(path);
-        }
+        app.apply_startup_paths(startup_paths);
         for path in crate::macos_open::take_opened_files() {
+            app.note_launch_file(&path);
             app.open_path(path);
         }
+        app.restore_unnamed_backups();
         app.sync_theme(&cc.egui_ctx);
         app
+    }
+
+    /// Builds another window that shares settings with this one.
+    pub fn spawn_sibling(&self, kind: SpawnWindow) -> Self {
+        let mut app = Self::blank();
+        app.settings = self.settings.clone();
+        app.settings_file = self.settings_file.clone();
+        app.colors = self.colors.clone();
+        app.last_system_theme = self.last_system_theme;
+        app.styled = false;
+        match kind {
+            SpawnWindow::SameWorkspace => {
+                if let Some(root) = self.project.root.clone() {
+                    app.open_folder(root);
+                } else {
+                    app.launch_file_dir = self.launch_file_dir.clone();
+                    app.restore_unnamed_backups();
+                }
+            }
+            SpawnWindow::BlankWorkspace => {
+                app.restore_unnamed_backups();
+            }
+        }
+        app
+    }
+
+    fn apply_startup_paths(&mut self, startup_paths: Vec<PathBuf>) {
+        for path in startup_paths {
+            self.note_launch_file(&path);
+            self.open_path(path);
+        }
+    }
+
+    fn note_launch_file(&mut self, path: &Path) {
+        if self.launch_file_dir.is_some() || path.is_dir() {
+            return;
+        }
+        if let Some(parent) = path.parent() {
+            self.launch_file_dir = Some(normalize_path(parent.to_path_buf()));
+        }
     }
 
     fn blank() -> Self {
@@ -306,6 +374,7 @@ impl QuipApp {
             active: 0,
             next_tab_id: 2,
             project: Project::default(),
+            launch_file_dir: None,
             sidebar: false,
             syntax_open: false,
             palette: Palette::default(),
@@ -317,6 +386,7 @@ impl QuipApp {
             find_doc_revision: u64::MAX,
             prompt: None,
             dialog: None,
+            spawn_window: None,
             note,
             colors: EditorColors::classic(),
             last_system_theme: egui::Theme::Light,
@@ -328,6 +398,10 @@ impl QuipApp {
         };
         let _ = &mut app.load_notes;
         app
+    }
+
+    fn backup_root(&self) -> PathBuf {
+        backup::resolve_backup_root(self.project.root.as_deref(), self.launch_file_dir.as_deref())
     }
 
     fn sync_theme(&mut self, ctx: &egui::Context) {
@@ -1143,8 +1217,11 @@ impl QuipApp {
                     );
                 }
                 let after = self.tabs.get(self.active).map(|tab| tab.doc.revision());
-                if before != after && self.note.starts_with("Saved") {
-                    self.note.clear();
+                if before != after {
+                    if self.note.starts_with("Saved") {
+                        self.note.clear();
+                    }
+                    self.schedule_unnamed_backup(self.active, now);
                 }
                 None
             }
@@ -1174,6 +1251,7 @@ impl QuipApp {
             Command::OpenFolder => self.dialog = Some(Dialog::OpenFolder),
             Command::CloseFolder => self.close_folder(),
             Command::NewTab => self.new_tab(),
+            Command::NewWindow => self.dialog = Some(Dialog::NewWindow),
             Command::CloseTab => {
                 if !self.tabs.is_empty() {
                     self.request_close(self.active);
@@ -1416,6 +1494,7 @@ impl QuipApp {
 
     fn open_folder(&mut self, root: PathBuf) {
         let root = normalize_path(root);
+        let previous_root = self.backup_root();
         self.project.root = Some(root.clone());
         self.project.tree = Some(quip_project::FileTree::new(root, self.settings.show_hidden_files));
         self.project.scroll_to_row = None;
@@ -1431,12 +1510,17 @@ impl QuipApp {
             self.reveal_active_in_tree(false);
         }
         self.invalidate_lsp_resolution();
+        self.remap_unnamed_backups(&previous_root);
+        self.restore_unnamed_backups();
     }
 
     fn close_folder(&mut self) {
+        let previous_root = self.backup_root();
         self.project = Project::default();
+        self.launch_file_dir = None;
         self.sidebar = false;
         self.invalidate_lsp_resolution();
+        self.remap_unnamed_backups(&previous_root);
     }
 
     fn refresh_workspace(&mut self, now: f64) {
@@ -1496,6 +1580,7 @@ impl QuipApp {
     }
 
     fn close_tab_now(&mut self, index: usize) {
+        self.delete_tab_backup(index);
         self.detach_server(index);
         self.tabs.remove(index);
         if self.tabs.is_empty() {
@@ -1555,9 +1640,13 @@ impl QuipApp {
         if rebind {
             self.detach_server(index);
         }
+        self.delete_tab_backup(index);
         let tab = &mut self.tabs[index];
         tab.path = Some(path.to_path_buf());
         tab.welcome = false;
+        tab.backup_id = None;
+        tab.last_backed_revision = None;
+        tab.backup_due_at = None;
         tab.doc.mark_clean();
         tab.needs_did_save = true;
         if rebind {
@@ -1844,7 +1933,13 @@ impl QuipApp {
         let Some(dialog) = self.dialog.take() else {
             return;
         };
+        if matches!(dialog, Dialog::NewWindow) {
+            // Rendered each frame in `step` until the user chooses.
+            self.dialog = Some(dialog);
+            return;
+        }
         match dialog {
+            Dialog::NewWindow => unreachable!("handled above"),
             Dialog::OpenFile => {
                 let mut picker = rfd::FileDialog::new();
                 if let Some(dir) = self.dialog_dir() {
@@ -2066,6 +2161,227 @@ impl QuipApp {
             PromptAction::Cancel => self.prompt = Some(Prompt::Close(index)),
         }
     }
+
+    fn schedule_unnamed_backup(&mut self, index: usize, now: f64) {
+        let needs_title = {
+            let Some(tab) = self.tabs.get_mut(index) else {
+                return;
+            };
+            if !tab.should_backup() {
+                return;
+            }
+            let was_welcome = tab.welcome;
+            if was_welcome {
+                tab.welcome = false;
+            }
+            tab.backup_due_at = Some(now + backup::IDLE_SECS);
+            was_welcome && tab.title_hint == "Welcome"
+        };
+        if needs_title {
+            let title = self.fresh_title();
+            if let Some(tab) = self.tabs.get_mut(index) {
+                tab.title_hint = title;
+            }
+        }
+    }
+
+    fn pump_unnamed_backups(&mut self, ctx: &egui::Context, now: f64) {
+        let mut due = false;
+        let mut soonest: Option<f64> = None;
+        for tab in &self.tabs {
+            if let Some(at) = tab.backup_due_at {
+                if at <= now {
+                    due = true;
+                } else {
+                    soonest = Some(soonest.map_or(at, |s| s.min(at)));
+                }
+            }
+        }
+        if due {
+            self.flush_due_unnamed_backups(now, false);
+        }
+        if let Some(at) = soonest {
+            let delay_ms = ((at - now).max(0.0) * 1000.0).ceil() as u64;
+            ctx.request_repaint_after(Duration::from_millis(delay_ms.max(50)));
+        }
+    }
+
+    /// Writes unnamed backups that are due, or all pending diffs when `force`.
+    pub fn flush_unnamed_backups(&mut self) {
+        self.flush_due_unnamed_backups(f64::MAX, true);
+    }
+
+    fn flush_due_unnamed_backups(&mut self, now: f64, force: bool) {
+        let root = self.backup_root();
+        let mut dirty_write = false;
+        for index in 0..self.tabs.len() {
+            let should = {
+                let tab = &self.tabs[index];
+                if !tab.should_backup() {
+                    false
+                } else if force {
+                    tab.last_backed_revision != Some(tab.doc.revision())
+                        || tab.backup_id.is_none() && tab.doc.is_dirty()
+                } else {
+                    tab.backup_due_at.is_some_and(|at| at <= now)
+                        && tab.last_backed_revision != Some(tab.doc.revision())
+                }
+            };
+            if !should {
+                if let Some(tab) = self.tabs.get_mut(index) {
+                    if tab.backup_due_at.is_some_and(|at| at <= now) {
+                        tab.backup_due_at = None;
+                    }
+                }
+                continue;
+            }
+            if self.persist_unnamed_tab(index, &root).is_ok() {
+                dirty_write = true;
+            }
+        }
+        if dirty_write {
+            let _ = self.rewrite_backup_index(&root);
+        }
+    }
+
+    fn persist_unnamed_tab(&mut self, index: usize, root: &Path) -> Result<(), String> {
+        let tab = self.tabs.get_mut(index).ok_or_else(|| "missing tab".to_string())?;
+        if tab.welcome && tab.doc.is_dirty() {
+            tab.welcome = false;
+        }
+        if tab.backup_id.is_none() {
+            tab.backup_id = Some(backup::new_backup_id());
+        }
+        let id = tab.backup_id.clone().unwrap();
+        let text = tab.doc.text();
+        let revision = tab.doc.revision();
+        backup::write_buffer(root, &id, &text)?;
+        tab.last_backed_revision = Some(revision);
+        tab.backup_due_at = None;
+        Ok(())
+    }
+
+    fn rewrite_backup_index(&self, root: &Path) -> Result<(), String> {
+        let tabs: Vec<BackupEntry> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, tab)| {
+                let id = tab.backup_id.as_ref()?;
+                if tab.path.is_some() {
+                    return None;
+                }
+                Some(BackupEntry {
+                    id: id.clone(),
+                    title_hint: tab.title_hint.clone(),
+                    caret: tab.doc.caret(),
+                    active: index == self.active,
+                })
+            })
+            .collect();
+        backup::save_index(root, &BackupIndex { tabs })
+    }
+
+    fn delete_tab_backup(&mut self, index: usize) {
+        let Some(id) = self.tabs.get(index).and_then(|tab| tab.backup_id.clone()) else {
+            return;
+        };
+        let root = self.backup_root();
+        if let Err(err) = backup::remove_entry(&root, &id) {
+            self.note = err;
+        }
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.backup_id = None;
+            tab.last_backed_revision = None;
+            tab.backup_due_at = None;
+        }
+    }
+
+    fn remap_unnamed_backups(&mut self, previous_root: &Path) {
+        let next_root = self.backup_root();
+        if previous_root == next_root {
+            return;
+        }
+        for index in 0..self.tabs.len() {
+            let Some(id) = self.tabs.get(index).and_then(|tab| tab.backup_id.clone()) else {
+                continue;
+            };
+            if self.tabs[index].path.is_some() {
+                continue;
+            }
+            let text = self.tabs[index].doc.text();
+            let _ = backup::remove_entry(previous_root, &id);
+            if let Err(err) = backup::write_buffer(&next_root, &id, &text) {
+                self.note = err;
+                continue;
+            }
+            let revision = self.tabs[index].doc.revision();
+            self.tabs[index].last_backed_revision = Some(revision);
+            self.tabs[index].backup_due_at = None;
+        }
+        let _ = self.rewrite_backup_index(&next_root);
+    }
+
+    fn restore_unnamed_backups(&mut self) {
+        let root = self.backup_root();
+        let index = backup::load_index(&root);
+        if index.tabs.is_empty() {
+            return;
+        }
+        let existing: HashSet<String> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| tab.backup_id.clone())
+            .collect();
+        let only_clean_welcome = self.tabs.len() == 1
+            && self.tabs[0].welcome
+            && !self.tabs[0].doc.is_dirty()
+            && self.tabs[0].path.is_none();
+
+        let mut restored: Vec<(Tab, bool)> = Vec::new();
+        for entry in index.tabs {
+            if existing.contains(&entry.id) {
+                continue;
+            }
+            let Ok(text) = backup::read_buffer(&root, &entry.id) else {
+                continue;
+            };
+            let mut doc = Document::from_text(&text);
+            doc.mark_dirty();
+            let caret = entry.caret.min(doc.len_chars());
+            doc.place(caret, false);
+            let mut tab = Tab::blank(self.alloc_id(), doc, entry.title_hint);
+            tab.backup_id = Some(entry.id);
+            tab.last_backed_revision = Some(tab.doc.revision());
+            restored.push((tab, entry.active));
+        }
+        if restored.is_empty() {
+            return;
+        }
+        if only_clean_welcome {
+            self.tabs.clear();
+            self.active = 0;
+        }
+        let mut active_index = None;
+        for (tab, active) in restored {
+            if active {
+                active_index = Some(self.tabs.len());
+            }
+            self.tabs.push(tab);
+        }
+        if let Some(index) = active_index {
+            self.active = index;
+        } else if only_clean_welcome {
+            self.active = 0;
+        }
+    }
+
+    fn handle_close_request(&mut self, ui: &egui::Ui) {
+        let close = ui.input(|input| input.viewport().close_requested());
+        if close {
+            self.flush_unnamed_backups();
+        }
+    }
 }
 
 struct BoundLanguage {
@@ -2151,20 +2467,126 @@ fn caret_diagnostic(tab: &Tab) -> Option<&Diagnostic> {
     tab.diagnostics.iter().find(|diag| diag.start_line == line_u)
 }
 
-impl eframe::App for QuipApp {
+struct ChildWindow {
+    id: u64,
+    app: QuipApp,
+}
+
+/// Top-level eframe app: root window plus optional deferred/immediate child windows.
+pub struct QuipHost {
+    root: QuipApp,
+    children: Vec<ChildWindow>,
+    next_window_id: u64,
+}
+
+impl QuipHost {
+    pub fn new(cc: &eframe::CreationContext<'_>, startup_paths: Vec<PathBuf>) -> Self {
+        Self {
+            root: QuipApp::new(cc, startup_paths),
+            children: Vec::new(),
+            next_window_id: 1,
+        }
+    }
+
+    fn drain_spawns(app: &mut QuipApp) -> Option<SpawnWindow> {
+        app.spawn_window.take()
+    }
+
+    fn spawn(&mut self, kind: SpawnWindow, from_root: bool) {
+        let source = if from_root {
+            &self.root
+        } else {
+            // Spawn requests originate from the focused child; use the last child as source.
+            self.children.last().map(|child| &child.app).unwrap_or(&self.root)
+        };
+        let child = source.spawn_sibling(kind);
+        let id = self.next_window_id;
+        self.next_window_id += 1;
+        self.children.push(ChildWindow { id, app: child });
+    }
+
+    fn flush_all(&mut self) {
+        self.root.flush_unnamed_backups();
+        for child in &mut self.children {
+            child.app.flush_unnamed_backups();
+        }
+    }
+}
+
+impl eframe::App for QuipHost {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        self.colors.clear()
+        self.root.colors.clear()
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.step(ui);
+        self.root.step(ui);
+        if let Some(kind) = Self::drain_spawns(&mut self.root) {
+            self.spawn(kind, true);
+        }
+
+        let ctx = ui.ctx().clone();
+        let mut closed = Vec::new();
+        let mut spawn_from_child: Option<(usize, SpawnWindow)> = None;
+
+        let child_ids: Vec<u64> = self.children.iter().map(|child| child.id).collect();
+        for (index, child_id) in child_ids.into_iter().enumerate() {
+            let Some(child) = self.children.get_mut(index) else {
+                continue;
+            };
+            let viewport_id = egui::ViewportId::from_hash_of(("quip-window", child_id));
+            let builder = egui::ViewportBuilder::default()
+                .with_inner_size([1080.0, 720.0])
+                .with_min_inner_size([680.0, 420.0])
+                .with_title("Quip")
+                .with_app_id("dev.quip.editor");
+
+            let mut close_child = false;
+            let mut spawn_kind = None;
+            ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
+                if ui.input(|input| input.viewport().close_requested()) {
+                    child.app.flush_unnamed_backups();
+                    close_child = true;
+                }
+                child.app.step(ui);
+                spawn_kind = child.app.spawn_window.take();
+            });
+            if close_child {
+                closed.push(index);
+            }
+            if let Some(kind) = spawn_kind {
+                spawn_from_child = Some((index, kind));
+            }
+        }
+
+        for index in closed.into_iter().rev() {
+            if index < self.children.len() {
+                self.children.remove(index);
+            }
+        }
+
+        if let Some((index, kind)) = spawn_from_child {
+            let child = if index < self.children.len() {
+                self.children[index].app.spawn_sibling(kind)
+            } else {
+                self.root.spawn_sibling(kind)
+            };
+            let id = self.next_window_id;
+            self.next_window_id += 1;
+            self.children.push(ChildWindow { id, app: child });
+        }
+    }
+
+    fn on_exit(&mut self) {
+        self.flush_all();
     }
 }
 
 impl QuipApp {
     pub(crate) fn step(&mut self, ui: &mut egui::Ui) {
         self.sync_theme(ui.ctx());
+        self.handle_close_request(ui);
         let now = ui.input(|input| input.time);
+        let accept_external_opens = ui.input(|input| input.focused);
         let dropped: Vec<PathBuf> = ui.input(|input| {
             input
                 .raw
@@ -2176,16 +2598,23 @@ impl QuipApp {
         for path in dropped {
             self.open_path(path);
         }
-        for path in crate::macos_open::take_opened_files() {
-            self.open_path(path);
+        if accept_external_opens {
+            for path in crate::macos_open::take_opened_files() {
+                self.note_launch_file(&path);
+                self.open_path(path);
+            }
         }
 
         let command = self.handle_input(ui, now);
         self.apply(command, now);
         self.pump(ui.ctx(), now);
+        self.pump_unnamed_backups(ui.ctx(), now);
 
         let colors = self.colors.clone();
-        let modal_open = self.palette.open || self.settings_panel.open || self.prompt.is_some();
+        let modal_open = self.palette.open
+            || self.settings_panel.open
+            || self.prompt.is_some()
+            || matches!(self.dialog, Some(Dialog::NewWindow));
         if modal_open {
             chrome::dismiss_tab_popup(ui.ctx());
         }
@@ -2488,6 +2917,21 @@ impl QuipApp {
             let name = self.tabs.get(index).map(Tab::name).unwrap_or_else(|| "This file".to_string());
             if let Some(action) = chrome::unsaved(ui, &name, &colors) {
                 self.apply_prompt(action);
+            }
+        }
+
+        if matches!(self.dialog, Some(Dialog::NewWindow)) {
+            if let Some(choice) = chrome::new_window(ui, &colors) {
+                self.dialog = None;
+                match choice {
+                    NewWindowChoice::SameWorkspace => {
+                        self.spawn_window = Some(SpawnWindow::SameWorkspace);
+                    }
+                    NewWindowChoice::BlankWorkspace => {
+                        self.spawn_window = Some(SpawnWindow::BlankWorkspace);
+                    }
+                    NewWindowChoice::Cancel => {}
+                }
             }
         }
 
@@ -4198,5 +4642,126 @@ command = "quip-smart-lsp"
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unnamed_idle_backup_writes_and_discard_removes() {
+        let root = std::env::temp_dir().join(format!(
+            "quip-unnamed-backup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let mut app = QuipApp::blank();
+        app.launch_file_dir = Some(root.clone());
+        app.new_tab();
+        let index = app.tabs.len() - 1;
+        app.tabs[index].doc.insert_at_caret("persisted untitled");
+        assert!(app.tabs[index].doc.is_dirty());
+        app.schedule_unnamed_backup(index, 1.0);
+        assert_eq!(app.tabs[index].backup_due_at, Some(1.0 + backup::IDLE_SECS));
+
+        app.flush_due_unnamed_backups(1.0 + backup::IDLE_SECS + 0.1, false);
+        let id = app.tabs[index].backup_id.clone().expect("backup id assigned");
+        assert_eq!(
+            backup::read_buffer(&root, &id).unwrap(),
+            "persisted untitled"
+        );
+        assert!(app.tabs[index].doc.is_dirty(), "backup must not mark clean");
+
+        app.close_tab_now(index);
+        assert!(backup::read_buffer(&root, &id).is_err());
+        assert!(backup::load_index(&root).tabs.is_empty());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn unnamed_backup_restores_dirty_and_save_as_clears() {
+        let root = std::env::temp_dir().join(format!(
+            "quip-unnamed-restore-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let id = "restored1".to_string();
+        backup::write_buffer(&root, &id, "hello from disk").unwrap();
+        backup::save_index(
+            &root,
+            &BackupIndex {
+                tabs: vec![BackupEntry {
+                    id: id.clone(),
+                    title_hint: "Untitled 9".into(),
+                    caret: 5,
+                    active: true,
+                }],
+            },
+        )
+        .unwrap();
+
+        let mut app = QuipApp::blank();
+        app.launch_file_dir = Some(root.clone());
+        app.restore_unnamed_backups();
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs[0].title_hint, "Untitled 9");
+        assert_eq!(app.tabs[0].doc.text(), "hello from disk");
+        assert!(app.tabs[0].doc.is_dirty());
+        assert_eq!(app.tabs[0].doc.caret(), 5);
+        assert_eq!(app.tabs[0].backup_id.as_deref(), Some(id.as_str()));
+
+        let saved = root.join("named.txt");
+        assert!(app.write_to(0, &saved, true));
+        assert!(app.tabs[0].path.is_some());
+        assert!(app.tabs[0].backup_id.is_none());
+        assert!(backup::read_buffer(&root, &id).is_err());
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn backup_root_follows_folder_then_home() {
+        let mut app = QuipApp::blank();
+        assert_eq!(app.backup_root(), backup::home_dir());
+        let folder = std::env::temp_dir().join(format!(
+            "quip-backup-root-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&folder).unwrap();
+        app.open_folder(folder.clone());
+        assert_eq!(app.backup_root(), normalize_path(folder.clone()));
+        app.close_folder();
+        assert_eq!(app.backup_root(), backup::home_dir());
+        fs::remove_dir_all(&folder).ok();
+    }
+
+    #[test]
+    fn spawn_sibling_blank_and_same_workspace() {
+        let folder = std::env::temp_dir().join(format!(
+            "quip-spawn-ws-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&folder).unwrap();
+        let mut app = QuipApp::blank();
+        app.open_folder(folder.clone());
+        let same = app.spawn_sibling(SpawnWindow::SameWorkspace);
+        assert_eq!(same.project.root.as_deref(), Some(normalize_path(folder.clone()).as_path()));
+        let blank = app.spawn_sibling(SpawnWindow::BlankWorkspace);
+        assert!(blank.project.root.is_none());
+        assert_eq!(blank.backup_root(), backup::home_dir());
+        fs::remove_dir_all(&folder).ok();
     }
 }

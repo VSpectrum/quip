@@ -8,7 +8,8 @@
 //! - [`fuzzy`]: case-insensitive fuzzy scoring shared by the palettes.
 //!
 //! The file index skips version control folders and build output (`.git`, `target`,
-//! `node_modules`, `dist`, `build`). Other dot-files are hidden unless `show_hidden` is set.
+//! `node_modules`, `dist`, `build`) plus Quip's unnamed-buffer folder (`.tmp-quip`).
+//! Other dot-files are hidden unless `show_hidden` is set.
 
 pub mod fuzzy;
 
@@ -24,7 +25,10 @@ pub const MAX_DEPTH: usize = 32;
 
 /// Returns `true` for names that never appear in the tree or the file index.
 pub fn always_skipped(name: &str) -> bool {
-    matches!(name, ".git" | ".DS_Store" | "target" | "node_modules" | "dist" | "build")
+    matches!(
+        name,
+        ".git" | ".DS_Store" | "target" | "node_modules" | "dist" | "build" | ".tmp-quip"
+    )
 }
 
 /// Returns `true` if `name` is excluded from the tree and the file index.
@@ -400,6 +404,13 @@ mod tests {
         tree.set_show_hidden(true);
         assert_eq!(names(&mut tree), vec![".config", "pkg_000", "README.md"]);
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn always_skips_tmp_quip_backup_folder() {
+        assert!(always_skipped(".tmp-quip"));
+        assert!(skip_name(".tmp-quip", true));
+        assert!(skip_name(".tmp-quip", false));
     }
 
     #[test]

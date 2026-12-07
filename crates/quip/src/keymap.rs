@@ -169,7 +169,8 @@ pub const ACTIONS: &[Action] = &[
     Action { command: Command::GoToDefinition, id: "go_to_definition", label: "Go to Definition", listed: true, defaults: &[chord(0, Key::F12)] },
     Action { command: Command::ShowHover, id: "show_documentation", label: "Show Documentation", listed: true, defaults: &[] },
     Action { command: Command::CommandPalette, id: "command_palette", label: "Command Palette", listed: true, defaults: &[chord(CMD | SHIFT, Key::P)] },
-    Action { command: Command::NewTab, id: "new_tab", label: "New Tab", listed: true, defaults: &[chord(CMD, Key::T), chord(CMD, Key::N)] },
+    Action { command: Command::NewTab, id: "new_tab", label: "New Tab", listed: true, defaults: &[chord(CMD, Key::T)] },
+    Action { command: Command::NewWindow, id: "new_window", label: "New Window", listed: true, defaults: &[chord(CMD, Key::N)] },
     Action { command: Command::OpenFile, id: "open_file", label: "Open File…", listed: true, defaults: &[chord(CMD, Key::O)] },
     Action { command: Command::OpenFolder, id: "open_folder", label: "Open Folder…", listed: true, defaults: &[chord(CMD | SHIFT, Key::O)] },
     Action { command: Command::CloseFolder, id: "close_folder", label: "Close Folder", listed: true, defaults: &[] },
@@ -477,6 +478,7 @@ mod tests {
         let keymap = Keymap::default();
         let lookup = |m: Modifiers, key| keymap.lookup(m, key, None);
         assert_eq!(lookup(mods(true, false, false, false), Key::T), Some(Command::NewTab));
+        assert_eq!(lookup(mods(true, false, false, false), Key::N), Some(Command::NewWindow));
         assert_eq!(lookup(mods(true, false, false, false), Key::Comma), Some(Command::OpenSettings));
         assert_eq!(lookup(mods(false, true, false, false), Key::A), Some(Command::PrevTab));
         assert_eq!(lookup(mods(false, true, false, false), Key::D), Some(Command::NextTab));
@@ -526,7 +528,7 @@ mod tests {
         let chord = Chord::new(CMD, Key::T);
         let previous = keymap.assign(Command::GoToFile, None, chord);
         assert_eq!(previous, Some(Command::NewTab));
-        assert_eq!(keymap.chords(Command::NewTab), &[Chord::new(CMD, Key::N)]);
+        assert!(keymap.chords(Command::NewTab).is_empty());
         assert_eq!(keymap.lookup(mods(true, false, false, false), Key::T, None), Some(Command::GoToFile));
         keymap.remove(Command::NextTab, 0);
 
