@@ -2158,7 +2158,8 @@ impl QuipApp {
         match action {
             PromptAction::Save => self.save_tab(index, true),
             PromptAction::Discard => self.close_tab_now(index),
-            PromptAction::Cancel => self.prompt = Some(Prompt::Close(index)),
+            // `take()` already cleared the prompt; leave it dismissed.
+            PromptAction::Cancel => {}
         }
     }
 
@@ -4763,5 +4764,20 @@ command = "quip-smart-lsp"
         assert!(blank.project.root.is_none());
         assert_eq!(blank.backup_root(), backup::home_dir());
         fs::remove_dir_all(&folder).ok();
+    }
+
+    #[test]
+    fn unsaved_close_cancel_dismisses_prompt() {
+        let mut app = QuipApp::blank();
+        app.new_tab();
+        let index = app.tabs.len() - 1;
+        app.tabs[index].doc.insert_at_caret("unsaved");
+        app.request_close(index);
+        assert!(matches!(app.prompt, Some(Prompt::Close(i)) if i == index));
+        assert_eq!(app.tabs.len(), 2);
+
+        app.apply_prompt(PromptAction::Cancel);
+        assert!(app.prompt.is_none(), "Cancel must dismiss the unsaved modal");
+        assert_eq!(app.tabs.len(), 2, "Cancel must keep the dirty tab open");
     }
 }
